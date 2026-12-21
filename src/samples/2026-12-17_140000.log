@@ -1,0 +1,2 @@
+{"message_type":"status","seconds_elapsed":10,"bytes_done":0,"files_done":0}
+{"message_type":"status","seconds_elapsed":60,"seconds_remaining":60,"percent_done":0.5,"total_files":24,"files_done":12,"total_bytes":2147483648,"bytes_done":1073741824,"current_files":["report.pdf"]}

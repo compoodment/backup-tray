@@ -1,0 +1,21 @@
+{
+  "run_id": "2026-12-17_130000",
+  "state": "running",
+  "phase": "cloud1",
+  "started": "2026-12-17T13:00:00+01:00",
+  "finished": null,
+  "log": "",
+  "offset": 0,
+  "result": {
+    "new": 0,
+    "changed": 0
+  },
+  "last_ok": "2026-12-16T19:24:00+01:00",
+  "last_ok_run": "2026-12-16_190000",
+  "checkpoint": "2026-12-16T19:00:00+01:00",
+  "last_start": "2026-12-16T19:00:00+01:00",
+  "first_pass": false,
+  "first": "2026-12-16T10:00:00+01:00",
+  "owner": 1234,
+  "owner_start": "639015000000000000"
+}

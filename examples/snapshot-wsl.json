@@ -1,0 +1,41 @@
+{
+  "language": "en",
+  "dataDirectory": "C:\\BackupData",
+  "repository": "sftp:backup-host:repository",
+  "snapshotHost": "device",
+  "boxBytes": "unknown",
+  "schedule": {
+    "tasks": [
+      "Scheduled backup",
+      "Manual backup"
+    ],
+    "dailyHours": [
+      7,
+      13,
+      19
+    ]
+  },
+  "notifications": {
+    "overdueDays": 3,
+    "storagePercent": 80,
+    "reminders": true
+  },
+  "volumeSnapshot": false,
+  "weeklyRetention": false,
+  "includeFile": "include.txt",
+  "excludeFile": "exclude.txt",
+  "gameBackup": "C:\\Apps\\Ludusavi\\ludusavi.exe",
+  "wsl": {
+    "distribution": "<distribution>",
+    "user": "<linux-user>",
+    "source": "/home/<linux-user>",
+    "restic": "/usr/bin/restic",
+    "dataDirectory": "/mnt/c/BackupData"
+  },
+  "probe": {
+    "host": "<your-storage-host>",
+    "port": 22,
+    "alternatePort": 2222,
+    "alternateRepository": "sftp:backup-alternate:repository"
+  }
+}

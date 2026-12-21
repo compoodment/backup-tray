@@ -1,0 +1,28 @@
+{
+  "language": "en",
+  "dataDirectory": "%LOCALAPPDATA%\\Backup",
+  "repository": "%USERPROFILE%\\BackupDrive\\repository",
+  "snapshotHost": "device",
+  "boxBytes": "unknown",
+  "schedule": {
+    "tasks": [
+      "Scheduled backup",
+      "Manual backup"
+    ],
+    "dailyHours": [
+      7,
+      13,
+      19
+    ]
+  },
+  "notifications": {
+    "overdueDays": 3,
+    "storagePercent": 80,
+    "reminders": true
+  },
+  "sources": [
+    "%USERPROFILE%\\Documents"
+  ],
+  "volumeSnapshot": false,
+  "weeklyRetention": false
+}

@@ -1,0 +1,1384 @@
+﻿# Windows PowerShell 5.1. Use -Demo to preview or -Check to print a status snapshot.
+param([switch]$SelfTest, [switch]$Demo, [switch]$Check, [string]$LogDir = '')
+# The icon runs in a hidden console: a progress bar (CIM, scheduled-task cmdlets) has no screen to draw on and throws.
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\backup-common.ps1"
+if ($SelfTest) { $LogDir = Join-Path $PSScriptRoot 'samples' }
+if (!$LogDir) { $LogDir = "$base\$logsName" }
+$base = Split-Path -Parent ([IO.Path]::GetFullPath($LogDir))
+if ($SelfTest) { $base = $LogDir }
+$NowTask = $StopTasks[1]
+$statusPath = Join-Path $LogDir $statusName
+$checkPath = Join-Path $LogDir $checkName
+$usagePath = Join-Path $base $usageName
+$NoteFile = Join-Path $PSScriptRoot 'notified.txt'
+$ErrFile = Join-Path $PSScriptRoot 'tray-error.log'
+$themePath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+$demoFiles = 'Pictures/2024/summer/IMG_2041.jpg','Documents/school/notes.docx'
+$tailLimit = 256KB
+
+# Every word on screen
+$W = @{
+  Running     = 'Backing up'
+  Done        = 'Backup done'
+  Attention   = 'Backup needs attention'
+  Unknown     = 'Backup'
+  StepGames   = 'Copying game saves'
+  StepWait    = 'Connecting to your backup box'
+  StepWindows = 'Step 1 of 2: Windows files'
+  StepWsl     = 'Step 2 of 2: WSL home'
+  Scanning    = 'Looking for new and changed files'
+  Last        = 'Last backup: {0}'
+  LastNone    = 'No finished backup found yet'
+  AllFine     = 'Everything went fine'
+  Failed      = 'The last backup did not work'
+  Old         = 'No backup for {0} days'
+  Progress    = '{0} of {1} GiB ({2}%)'
+  Left        = 'about {0} left'
+  ShowFiles   = 'Click to see what is being backed up'
+  HideFiles   = 'Hide the list'
+  NoFiles     = 'Nothing is being sent right now.'
+  Counts      = 'Last backup sent {0} new and {1} changed files.'
+  Now         = 'Back up now'
+  Starting    = 'Starting the backup'
+  StartingSub = 'This can take a minute'
+  FailTitle   = 'The backup did not work'
+  OldTitle    = 'No backup for {0} days'
+  OldText     = 'Leave the computer on for a while with internet, and it makes one by itself. Or click Back up now.'
+  Quit        = 'Close this icon'
+  Today       = 'today at {0}'
+  Yesterday   = 'yesterday at {0}'
+  Tomorrow    = 'tomorrow at {0}'
+  AllBackedUp = 'All backed up'
+  Took        = 'took {0} min'
+  Next        = 'Next attempt around {0}'
+  SendingNow  = 'Recent files'
+  NewFiles    = 'new files'
+  ChangedFiles = 'changed files'
+  FailSub     = 'It tries again at the next backup time'
+  OldSub      = 'Leave the computer on with internet for a while'
+}
+$W.At = ' at '; $W.LessMin = 'less than a minute'; $W.H = 'h'; $W.Stop = 'Stop backup'; $W.Stopping = 'Stopping the backup'
+$W.FullTitle = 'Backup storage almost full'; $W.FullSub = 'Time to make room or a bigger box'; $W.FullText = 'The backup box is {0}% full. Nothing is lost yet.'
+$W.RequestFailed = 'The backup request could not be completed. Please check the computer backup settings.'
+$W.StopUnconfirmed = 'Could not confirm that all parts stopped. Please check the backup.'
+$W.Cleanup = 'Cleaning up older backups'
+$W.Finish = 'Finishing up'
+$W.Unavailable = 'Backup status unavailable'
+$W.Unfinished = 'The last backup did not finish'; $W.CheckAttention = 'The backup check needs attention'; $W.UsageDate = 'Measured {0}'
+$W.StopSub = 'The next backup carries on where this one stopped'; $W.StepAll = 'Backup files'; $W.Soon = 'within the hour'
+$W.Cloud = 'Copying online files'; $W.Device = 'Copying local folders'; $W.Snapshot = 'Taking a snapshot'
+$W.Versions = 'Earlier copies are in versions.'; $W.FullHelp = 'Check the verification log.'
+if (!$config.wsl) { $W.StepWindows = 'Windows files' }
+if ($dutch) {
+  $W = @{
+    Running = 'Back-up wordt gemaakt'; Done = 'Back-up klaar'; Attention = 'Back-up heeft aandacht nodig'; Unknown = 'Back-up'
+    StepGames = 'Spelgegevens kopiëren'; StepWait = 'Verbinding maken'; StepWindows = 'Windows-bestanden'; StepWsl = 'WSL-bestanden'; StepAll = 'Back-upbestanden'
+    Scanning = 'Bestanden vergelijken'; Last = 'Laatste back-up: {0}'; LastNone = 'Nog geen back-up gevonden'
+    AllFine = 'Alles is goed gegaan'; Failed = 'De laatste back-up is niet gelukt'; Old = 'Al {0} dagen geen back-up'
+    Progress = '{0} van {1} GiB ({2}%)'; Left = 'nog ongeveer {0}'; ShowFiles = ''; HideFiles = ''
+    NoFiles = 'Er wordt nu niets verstuurd.'; Counts = ''; Now = 'Nu back-up maken'
+    Starting = 'Back-up wordt gestart'; StartingSub = 'Dit kan een minuutje duren'
+    FailTitle = 'De back-up is niet gelukt'
+    OldTitle = 'Al {0} dagen geen back-up'; OldText = 'Laat de computer een tijdje aanstaan met internet, dan maakt hij er vanzelf een. Of klik op Nu back-up maken.'
+    Quit = 'Dit icoontje sluiten'; Today = 'vandaag om {0}'; Yesterday = 'gisteren om {0}'; Tomorrow = 'morgen om {0}'
+    AllBackedUp = 'Back-up klaar'; Took = 'duurde {0} min'; Next = 'Volgende poging rond {0}'
+    SendingNow = 'Recente bestanden'; NewFiles = 'nieuwe bestanden'; ChangedFiles = 'gewijzigde bestanden'
+    FailSub = 'Hij probeert het vanzelf opnieuw'; OldSub = 'Laat de computer een tijdje aanstaan met internet'
+    At = ' om '; LessMin = 'minder dan een minuut'; H = 'uur'; Stop = 'Back-up stoppen'; Stopping = 'Back-up wordt gestopt'
+    StopSub = 'De volgende back-up gaat verder waar deze stopte'; Soon = 'binnen een uur'
+    RequestFailed = 'Het is niet gelukt. Vraag iemand om naar de back-upinstellingen te kijken.'
+    StopUnconfirmed = 'Het stoppen is nog niet bevestigd. Vraag even hulp.'
+    Cleanup = 'Oude versies opruimen'; Finish = 'Back-up afronden'
+    Cloud = 'Online bestanden kopiëren'; Device = 'Lokale mappen kopiëren'; Snapshot = 'Extra kopie van de computer maken'
+    Versions = 'Tot de back-up klaar is, vind je vorige kopieën in versions.'
+    Unavailable = 'Back-upstatus nu niet beschikbaar'
+    Unfinished = 'De laatste back-up is niet afgemaakt'; CheckAttention = 'De back-upcontrole heeft aandacht nodig'; UsageDate = 'Gemeten {0}'
+    FullHelp = 'Vraag even hulp.'; FullTitle = 'Back-up-opslag bijna vol'; FullSub = 'Ongeveer {0}% vol'
+    FullText = 'De opslag is ongeveer {0}% vol. Vraag even hulp.'
+  }
+}
+$W.Retry = if ($dutch) { 'Opnieuw proberen' } else { 'Try again' }
+$W.WaitStop = if ($dutch) { 'De huidige stap wordt eerst afgemaakt' } else { 'Waiting for the current step to finish' }
+$W.Stopped = if ($dutch) { 'Back-up gestopt' } else { 'Backup stopped' }
+$Dot = ' ' + [char]0x00B7 + ' '
+$ArrowRight = [char]0x25B8
+$ArrowDown  = [char]0x25BE
+
+function Write-Err([string]$m) {
+  if ($SelfTest -or ($Check -and $Demo)) { throw $m }
+  try { Add-Content -Encoding UTF8 -LiteralPath $ErrFile -Value ('{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $m) } catch { Write-Warning "Tray log: $_" }
+}
+
+function Format-When($t) {
+  $now = Get-Date
+  $hm = $t.ToString('HH:mm')
+  if ($t.Date -eq $now.Date) { return ($W.Today -f $hm) }
+  if ($t.Date -eq $now.Date.AddDays(-1)) { return ($W.Yesterday -f $hm) }
+  return $t.ToString('d MMM') + $W.At + $hm
+}
+
+function Format-Eta([string]$eta) {
+  if (-not $eta) { return '' }
+  $p = @($eta.Split(':') | ForEach-Object { [int]$_ })
+  $sec = 0; foreach ($x in $p) { $sec = $sec * 60 + $x }
+  if ($sec -lt 60) { return $W.LessMin }
+  $min = [math]::Ceiling($sec / 60)
+  if ($min -lt 60) { return "$min min" }
+  $h = [math]::Floor($min / 60); $m = $min % 60
+  if ($m -eq 0) { return "$h $($W.H)" }
+  return "$h $($W.H) $m min"
+}
+
+function Set-Progress($doneBytes,$totalBytes,$seconds,$names) {
+  $tail.files = @($names | Where-Object { $_ } | Select-Object -First 4)
+  $tail.done = $tail.total = $null
+  $tail.percent = -1
+  $tail.eta = ''
+  if ($totalBytes -gt 0) {
+    $tail.done = ([double]$doneBytes / 1GB).ToString('0.0')
+    $tail.total = ([double]$totalBytes / 1GB).ToString('0.0')
+    $tail.percent = [math]::Min(100.0,[math]::Floor(100.0 * $doneBytes / $totalBytes))
+    # Both JSON formats use seconds, including whole days. Restic's first estimates can be centuries.
+    if ($null -ne $seconds -and [string]$seconds -ne '-' -and [double]$seconds -gt 0 -and [double]$seconds -lt 30 * 86400) { $tail.eta = [string][long][math]::Ceiling([double]$seconds) }
+  }
+}
+
+function Read-Progress($record,$s) {
+  # Only backup runs' logs (yyyy-MM-dd_HHmm[ss].log); drive.log and check-*.log sit beside them.
+  $path = Join-Path $LogDir "$($record.run_id).log"
+  if ($record.log -ne [IO.Path]::GetFullPath($path) -or !(Test-Path -LiteralPath $path)) { return }
+  $key = "$path/$($record.started)/$($record.phase)/$($record.offset)"
+  if ($script:tail.key -ne $key) {
+    $script:tail = @{key=$key; position=[long]$record.offset; files=@(); percent=-1; fragment=[byte[]]@(); skip=$false}
+  }
+  $stream = [IO.File]::Open($path,'Open','Read','ReadWrite, Delete')
+  try {
+    if ($stream.Length -lt $tail.position) { throw 'Progress log was truncated' }
+    if ($stream.Length - $tail.position -gt $tailLimit) {
+      $tail.position = $stream.Length - $tailLimit
+      $tail.skip = $true
+      $tail.fragment = [byte[]]@()
+    }
+    if ($stream.Length -eq $tail.position) {
+      $s.Files=$tail.files; $s.Percent=$tail.percent; $s.DoneGB=$tail.done; $s.TotalGB=$tail.total; $s.Eta=$tail.eta
+      return
+    }
+    $stream.Position = $tail.position
+    $buffer = [byte[]]::new($tailLimit + $tail.fragment.Length)
+    $tail.fragment.CopyTo($buffer,0)
+    $length = $tail.fragment.Length + $stream.Read($buffer,$tail.fragment.Length,$tailLimit)
+    $tail.position = $stream.Position
+  } finally { $stream.Dispose() }
+  $start = 0
+  while ($start -lt $length) {
+    $end = [array]::IndexOf($buffer,[byte]10,$start,$length-$start)
+    if ($end -lt 0) { break }
+    $line = $utf8.GetString($buffer,$start,$end-$start).TrimStart([char]0xFEFF)
+    $start = $end + 1
+    if ($tail.skip) { $tail.skip = $false; continue }
+    if (!$line.StartsWith('{')) { continue }
+    try {
+      $eventData = $line | ConvertFrom-Json
+      if ($eventData.message_type -eq 'status') {
+        Set-Progress ([long]$eventData.bytes_done) $eventData.total_bytes $eventData.seconds_remaining $eventData.current_files
+      } elseif ($eventData.stats) {
+        $stats = $eventData.stats
+        $tail.stats = $stats
+        $names = @($stats.transferring | ForEach-Object { $_.name })
+        Set-Progress $stats.bytes $stats.totalBytes $stats.eta $names
+      } elseif ($eventData.level -eq 'error') {
+        # Retries are already logged. Only the tool exit code decides the run result.
+        $tail.lastError = $eventData.msg
+      } elseif ($eventData.object -and $eventData.msg -match 'Copied \(') {
+        $tail.files = @((@($eventData.object) + $tail.files) | Select-Object -First 4)
+      }
+    } catch { Write-Err "Progress: $_" }
+  }
+  if ($length-$start -gt $tailLimit) { $tail.skip=$true; $start=$length }
+  $tail.fragment = [byte[]]::new($length-$start)
+  [array]::Copy($buffer,$start,$tail.fragment,0,$length-$start)
+  $s.Files=$tail.files; $s.Percent=$tail.percent; $s.DoneGB=$tail.done; $s.TotalGB=$tail.total; $s.Eta=$tail.eta
+}
+
+function Get-BackupTask([string]$name) {
+  if ($Demo) { return @{State=3} }
+  # The ScheduledTasks cmdlets can query the console buffer in EndProcessing
+  # even with progress hidden. The logon task has no console reader.
+  $scheduler = New-Object -ComObject Schedule.Service
+  $scheduler.Connect()
+  $task = $scheduler.GetFolder('\').GetTask($name)
+  if (!$task) { throw "Backup task unavailable: $name" }
+  return $task
+}
+function Get-RunningBackupTasks {
+  foreach ($name in $StopTasks) {
+    $task = Get-BackupTask $name
+    $state = $task.State
+    if ($null -eq $state) { throw "Cannot read backup task state: $name" }
+    if ($state -eq 4) { $task } # TASK_STATE_RUNNING
+  }
+}
+function Get-BackupTaskRunning {
+  if ($SelfTest) { return $script:testBusy }
+  return (@(Get-RunningBackupTasks).Count -gt 0)
+}
+function Test-RunOwner($record) {
+  try {
+    # The unelevated tray cannot read StartTime on the elevated task.
+    # Win32_Process exposes creation time to microsecond precision.
+    if ("$($record.owner)" -notmatch '^[1-9]\d*$') { return $false }
+    $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$($record.owner)" -Property Name,CreationDate -ErrorAction Stop
+    if ($owner.Name -ne 'powershell.exe' -or !$owner.CreationDate) { return $false }
+    $ticks = [long]$record.owner_start
+    return $owner.CreationDate.ToUniversalTime().Ticks -eq ($ticks - $ticks % 10)
+  } catch {
+    Write-Err "Backup owner: $_"
+    return $false
+  }
+}
+function Get-Status {
+  $now = Get-Date
+  $s = @{State='unknown'; Percent=-1; Files=@(); Step=''; Busy=$false}
+  try {
+    $record = Read-Text $statusPath | ConvertFrom-Json
+    $s.Busy = Get-BackupTaskRunning
+    if ($isCloud) {
+      # Confirmed differences take priority over an incomplete check.
+      $verification = Read-Text $checkPath | ConvertFrom-Json
+      if ($verification.attention -or $verification.result -eq 'DIFFERENCES') {
+        $s.CheckId = $verification.when
+      }
+    }
+    if ($s.Busy -and $record.state -ne 'running') {
+      $s.State = 'starting'
+      return $s
+    }
+    if (!$record) {
+      if ($isCloud) {
+        $saved = Read-Text "$base\$checkpointName"
+        if ($saved) { $s.Anchor = [datetime]::Parse($saved) }
+      }
+      $s.First = $script:firstSeen
+      if ($s.CheckId) { $s.State='check' }
+      elseif ($s.First) {
+        if ((Get-Days $s) -ge $WarnDays) { $s.State='old' }
+      }
+      return $s
+    }
+    if ($record.run_id -notmatch '^\d{4}-\d\d-\d\d_\d{6}$' -or $record.state -notin 'running','ok','stopped','failed') { throw 'Invalid run record' }
+    $s.Id = $record.run_id
+    $s.First = if ($record.first) { [datetime]$record.first } else { [datetime]$record.started }
+    if ($record.last_ok -and [datetime]$record.last_ok -le $now) {
+      $s.LastOk = [datetime]$record.last_ok
+    }
+    if ($record.checkpoint) { $s.Anchor = [datetime]$record.checkpoint }
+    if ($record.state -eq 'running') {
+      if (!$s.Busy) { $s.State='unfinished'; return $s }
+      if (!(Test-RunOwner $record)) {
+        $s.State='starting'
+        $s.Unfinished=$true
+        $s.Id=$null
+        return $s
+      }
+      if ($record.phase -eq 'finishing') { $s.State='cleanup'; return $s }
+      $s.Stopping = $record.phase -ne 'publish' -and (Read-Text "$base\$stopName") -ceq $record.started
+      $s.Publishing = $record.phase -eq 'publish'
+      $s.State='running'
+      $s.Step = switch -Regex ($record.phase) {
+        '^cloud' { $W.Cloud }
+        '^verify$' { if ($dutch) { 'Online bestanden controleren' } else { 'Checking online files' } }
+        '^device' { $W.Device }
+        '^snapshot$' { $W.Snapshot }
+        '^games$' { $W.StepGames }
+        '^wait$' { $W.StepWait }
+        '^windows$' { $W.StepWindows }
+        '^wsl$' { $W.StepWsl }
+        '^starting$' { $W.Starting }
+        default { $W.Finish }
+      }
+      $s.VersionHint = $isCloud -and $record.phase -ne 'starting'
+      $s.Copy = $record.phase -match '^(cloud|device|verify)'
+      $s.InRestic = $record.phase -in 'windows','wsl','snapshot'
+      if ($s.Copy -or $s.InRestic) {
+        try { Read-Progress $record $s } catch { Write-Err "Reading progress: $_" }
+      }
+      return $s
+    }
+    if (!$record.finished) { throw 'Missing finish time' }
+    $s.LastEnd = [datetime]$record.finished
+    if ($record.state -eq 'stopped') { $s.State='stopped' }
+    elseif ($record.state -eq 'failed') { $s.State='failed'; $s.Reason=Format-Failure $record }
+    elseif (!$s.LastOk) { throw 'Invalid success time' }
+    elseif (($now - $s.LastOk).TotalDays -ge $WarnDays) { $s.State='old' }
+    else {
+      $s.State='ok'
+      $elapsed = ([datetimeoffset]$record.finished - [datetimeoffset]$record.started).TotalMinutes
+      if ($elapsed -ge 0) { $s.Minutes = [math]::Ceiling($elapsed) }
+      $s.New=$record.result.new; $s.Changed=$record.result.changed
+    }
+    if ($s.CheckId -and $s.State -eq 'ok') { $s.State='check' }
+    if ($record.state -eq 'ok' -and $s.State -in 'ok','check') {
+      try {
+        $usage = Read-Text $usagePath
+        if ($usage -match '^(\d+) (.+)$') {
+          $measured = [datetime]$Matches[2]
+          if ($measured -le $now -and $measured -ge $now.AddDays(-$usageDays) -and $measured -ge [datetime]$record.started) {
+            $s.UsedBytes = [long]$Matches[1]
+            $s.UsageDate = $measured
+            if ($quota) {
+              $s.FullPct = [math]::Floor(100.0 * $s.UsedBytes / $quota)
+              if ($s.State -eq 'ok' -and $s.FullPct -ge $warnPercent) { $s.State='full' }
+            }
+          }
+        }
+      } catch { Write-Err "Reading storage usage: $_" }
+    }
+  } catch {
+    Write-Err "Status: $_"
+    $s.State='unavailable'; $s.Busy=$true
+  }
+  return $s
+}
+
+function Get-Days($s) {
+  $t = $s.LastOk; if (-not $t) { $t = $s.First }; if (-not $t) { return 0 }
+  return [int][math]::Floor(((Get-Date) - $t).TotalDays)
+}
+
+function Next-Backup($s) {
+  $now = Get-Date
+  if ($intervalHours) {
+    $next = $now.Date.AddHours($now.Hour + 1)
+    try {
+      if ($Demo) { return $next }
+      $planned = if (!$SelfTest) { (Get-BackupTask $StopTasks[0]).NextRunTime }
+      if ($planned -gt $now) { $next = $planned }
+    } catch { Write-Err "Schedule: $_" }
+    if ($s.State -ne 'unfinished' -and $s.Anchor -and $s.Anchor -le $now) {
+      while ($next -lt $s.Anchor.AddHours($intervalHours)) { $next = $next.AddHours(1) }
+    }
+    return $next
+  }
+  if ($s.State -eq 'unfinished' -or !$s.Anchor -or $s.Anchor.Date -ne $now.Date) {
+    foreach ($hour in $dailyHours) { if ($now.Date.AddHours($hour) -gt $now) { return $now.Date.AddHours($hour) } }
+  }
+  return $now.Date.AddDays(1).AddHours($dailyHours[0])
+}
+function Notify($s) {
+  if (!$config.notifications.reminders -or $Demo -or $s.State -in 'running','starting','cleanup','unavailable','unknown') { return }
+  if ((Get-Days $s) -ge $WarnDays) {
+    $title = if ($s.LastOk) { $W.OldTitle -f (Get-Days $s) } else { $W.LastNone }
+    Send-Reminder "old $((Get-Date).ToString('yyyy-MM-dd'))" $title $W.OldText
+  }
+}
+function Format-StorageBytes([long]$bytes) {
+  foreach ($unit in 'TB','GB','MB','KB') {
+    $scale = @{TB=1e12; GB=1e9; MB=1e6; KB=1e3}[$unit]
+    if ($bytes -ge $scale) { return '{0:0.##} {1}' -f ($bytes / $scale),$unit }
+  }
+  return "$bytes B"
+}
+function Format-Usage($s) {
+  $amount = if ($null -eq $s.UsedBytes) {
+    if ($dutch) { 'onbekend' } else { 'unknown' }
+  } else { Format-StorageBytes $s.UsedBytes }
+  if (!$quota) {
+    if ($dutch) { return "Gebruikt: $amount (gegevens van deze back-up)" }
+    return "Used: $amount (this backup's data)"
+  }
+  $limit = Format-StorageBytes $quota
+  if ($dutch) { return "Gebruikt $amount van $limit" }
+  return "Used $amount of $limit"
+}
+function Format-Failure($record) {
+  if ($record.phase -eq 'verify') {
+    if ($record.result.reason -eq 'differences') {
+      if ($dutch) { return 'Verschillen gevonden in de online back-up' }
+      return 'Online backup differences found'
+    }
+    if ($dutch) { return 'Controle van online bestanden mislukt' }
+    return 'Online file verification failed'
+  }
+  $r = $record.result
+  foreach ($set in "Windows","WSL","restic") {
+    if ($r.$set -eq 3) {
+      $label = if ($set -eq "restic") { "Restic" } else { $set }
+      if ($dutch) { return "$label kon sommige bestanden niet lezen (restic 3)" }
+      return "$label could not read some files (restic 3)"
+    }
+  }
+  if ($dutch) {
+    switch ($r.reason) {
+      'space' { return 'Er is te weinig opslagruimte' }
+      'access' { return 'Toegang geweigerd' }
+      'locked' { return 'De back-upopslag is vergrendeld' }
+      'connection' { return 'Verbinding maken is mislukt' }
+      'tool' { return 'Een back-upprogramma kon niet starten' }
+    }
+    if ($r.missing) { return "Ontbrekende paden ($($r.missing))" }
+    foreach ($set in 'Windows','WSL') {
+      if ($r.$set) { return "$set back-up mislukt (restic $($r.$set))" }
+    }
+    if ($r.cloud) { return "Online bestanden kopiëren mislukt (rclone $($r.cloud))" }
+    if ($r.device) { return "Lokale mappen kopiëren mislukt (rclone $($r.device))" }
+    if ($r.restic) { return "Extra kopie mislukt (restic $($r.restic))" }
+    switch -Regex ($record.phase) {
+      '^cloud' { return 'Online bestanden kopiëren mislukt' }
+      '^device' { return 'Lokale mappen kopiëren mislukt' }
+      '^snapshot' { return 'Extra kopie mislukt' }
+      '^publish' { return 'Resultaat opslaan mislukt' }
+      '^finishing' { return 'Opruimen of afronden mislukt' }
+      default { return 'Voorbereiden mislukt. Controleer het logboek.' }
+    }
+  }
+  switch ($r.reason) {
+    'space' { return 'There is not enough storage space' }
+    'access' { return 'Access was denied' }
+    'locked' { return 'The backup repository is locked' }
+    'connection' { return 'Could not connect to backup storage' }
+    'summary' { return 'A backup summary was missing' }
+    'paths' { return 'No folders on the backup list were found' }
+    'tool' { return 'A backup program could not start' }
+  }
+  if ($r.cloud) { return "Online copy failed (rclone $($r.cloud))" }
+  if ($r.device) { return "Local copy failed (rclone $($r.device))" }
+  if ($r.restic) { return "Snapshot failed (restic $($r.restic))" }
+  if ($r.missing) { return "Missing backup paths ($($r.missing))" }
+  foreach ($set in 'Windows','WSL') {
+    if ($r.$set) { return "$set backup failed (restic $($r.$set))" }
+  }
+  switch ($record.phase) {
+    'windows' { 'Could not back up Windows files' }
+    'wsl' { 'Could not complete the WSL backup or verify both summaries' }
+    'wait' { 'Could not connect to backup storage' }
+    'finishing' { 'Cleanup or final reporting failed' }
+    default { 'Backup preparation failed. Check the run log.' }
+  }
+}
+if ($SelfTest) {
+  $script:failures = 0
+  function Test-Case($name,[scriptblock]$test) {
+    try {
+      $results = @(& $test)
+      if ($results.Count -ne 1 -or $results[0] -isnot [bool] -or !$results[0]) { throw 'Unexpected result' }
+      Write-Output "PASS $name"
+    } catch { $script:failures++; Write-Output "FAIL ${name}: $_" }
+  }
+  . "$PSScriptRoot\backup-steps.ps1"
+  Test-Case 'incomplete snapshots identify unreadable files in both languages' {
+    foreach ($set in 'restic','windows','wsl') {
+      $record = @{phase='snapshot';result=@{$set=3}}
+      $dutch = $true
+      if ((Format-Failure $record) -notlike '*niet lezen*') { return $false }
+      $dutch = $false
+      if ((Format-Failure $record) -notlike '*could not read*') { return $false }
+    }
+    $true
+  }
+  Test-Case 'redirected folders cannot share their original destination with another source' {
+    function Get-ProfileFolders($name) {
+      if ($name -eq 'Documents') { @{name='Documents';path='redirected'}; @{name='Documents-original';path='original'} }
+      else { @{name=$name;path='another'} }
+    }
+    $folders = @('Documents')
+    if (((Get-CopyJobs).src -join ',') -ne 'source:,redirected,original') { return $false }
+    $folders += 'Documents-original'
+    try { $null = Get-CopyJobs; return $false } catch { $_ -like '*Duplicate copy destination*' }
+  }
+  Test-Case 'migration skips existing files and reports conflicts' {
+    function rclone.exe { $commands.Add(($args -join ' ')); $script:LASTEXITCODE = [int]($args[0] -eq 'check') }
+    $commands = [Collections.Generic.List[string]]::new()
+    try { & "$PSScriptRoot\migrate.ps1" 'archive:' 'online:'; return $false } catch { if ($_ -notlike '*Review differences*') { throw } }
+    $commands[0] -eq 'copy archive: online: --ignore-existing' -and $commands[1] -eq 'check archive: online: --one-way --download'
+  }
+  Test-Case 'lock access failures are recorded and rethrown' {
+    function Open-Lock { throw 'access denied' }
+    function Add-VerifiedLine($path,$line) { $state.line = $line }
+    $state = @{}
+    try { $null = Open-BackupLock 'test'; return $false } catch {
+      $_ -like '*access denied*' -and $state.line -like '*access denied*'
+    }
+  }
+  Test-Case 'confirmed differences remain visible when verification also fails' {
+    function Read-Text($path) { if ($path -like '*.differences') { 'changed.txt' } }
+    function Save-Text($path,$value) { if ($path -like '*check.json') { $state.check = $value | ConvertFrom-Json } }
+    function Set-Phase {}
+    function Invoke-Tool { $script:code = 1 }
+    $state = @{}; $run = @{result=@{}}; $now = Get-Date
+    try { Invoke-WeeklyCheck @{src='online:';dst='target:';filter=@()}; return $false } catch {
+      $state.check.result -eq 'DIFFERENCES' -and $run.result.reason -eq 'differences'
+    }
+  }
+  Test-Case 'weekly online check reads contents and retries failures' {
+    function Read-Text { $state.saved }
+    function Save-Text($path,$value) { $state.saved = $value }
+    function Set-Phase {}
+    function Invoke-Tool($exe,$argv) { $state.calls++; $state.command = $argv -join ' '; $script:code = $result }
+    $state = @{calls=0}; $now = Get-Date; $result = 1
+    $job = @{src='online:';dst='target:';filter=@('--exclude','skip')}
+    try { Invoke-WeeklyCheck $job; return $false } catch { if ($_ -notlike '*verification failed*') { throw } }
+    $result = 0
+    Invoke-WeeklyCheck $job
+    Invoke-WeeklyCheck $job
+    $state.calls -eq 2 -and $state.command -like 'check online: target: --one-way --download *--exclude skip'
+  }
+  Test-Case 'same size replacements force a copy for both sources' {
+    function Invoke-Tool($exe,$argv,[switch]$Capture) {
+      $script:code = 0
+      if ($Capture) { return '[{"Path":"a","Size":4,"Hashes":{"md5":"new"}}]' }
+      if ('--ignore-times' -in $argv) { $seen.Add($argv[1]) }
+    }
+    function Read-Text { '[{"Path":"a","Size":4,"Hashes":{"md5":"old"}}]' }
+    function Save-Text($path,$value) { if ($value -eq 'a') { $seen.Add('a') } }
+    $seen = [Collections.Generic.List[string]]::new()
+    foreach ($src in 'online:','local') {
+      Invoke-ContentCopy @{src=$src;filter=@();local=($src -eq 'local')} @('copy',$src,'target') 'inventory'
+    }
+    ($seen -join ',') -eq 'a,online:,a,local'
+  }
+  Test-Case 'copy archives replacements, snapshots local folders and verifies success' {
+    function Invoke-WeeklyCheck {}
+    function Invoke-ContentCopy($job,$options) { Invoke-Tool $rc $options }
+    function Initialize-Cloud {}
+    function Get-ProfileFolders($name) { @{name=$name; path=$name} }
+    function Set-Phase($phase) { $run.phase = $phase }
+    function Save-Text($path,$value) { $run.saved = $value }
+    function Publish-Line($path,$value) { $run.published = "$path $value" }
+    function Add-VerifiedLine {}
+    function Log($message) { throw $message }
+    function Invoke-Tool($exe,$argv,[switch]$Capture,[switch]$Summary) {
+      $script:code = 0
+      $commands.Add(($argv -join ' '))
+      if ($Capture) { return '{"bytes":100}' }
+      if ($Summary) { $run.result.summaries++ }
+    }
+    $commands = [Collections.Generic.List[string]]::new()
+    $run = @{result=@{summaries=0}; started='start'}
+    $stamp = 'example'
+    Invoke-CopyBackup
+    $commands.Count -eq 5 -and $commands[0] -like 'copy source: destination:online --backup-dir destination:versions/example/online *' -and
+      $commands[3] -like 'backup * -- Documents Pictures' -and $commands[4] -eq 'size destination: --json' -and
+      $run.published -eq 'destination:status/last-run.txt example OK' -and $run.saved -eq 'start'
+  }
+  Test-Case 'Windows alone requires a summary and never prunes after a failed backup' {
+    function Require-Tool {}
+    function Set-Phase($phase) { $run.phase = $phase }
+    function Get-IncludedPaths { 'Documents' }
+    function Save-Text {}
+    function Log {}
+    function Measure-RepositoryUsage {}
+    function Add-VerifiedLine {}
+    function Update-Retention { $run.pruned = $true }
+    function Invoke-Tool($exe,$argv,[switch]$Summary) {
+      $script:code = $exitCode
+      if ($Summary) { $run.result.summaries = $count }
+    }
+    $config = @{weeklyRetention=$true}
+    $run = @{result=@{}}
+    $exitCode = 3
+    $count = 1
+    try { Invoke-SnapshotBackup; return $false } catch { if ($_ -notlike '*incomplete*') { throw } }
+    $exitCode = 0
+    $count = 0
+    try { Invoke-SnapshotBackup; return $false } catch { if ($_ -notlike '*Missing backup summary*') { throw } }
+    if ($run.pruned) { return $false }
+    $count = 1
+    Invoke-SnapshotBackup
+    $run.pruned -and $run.phase -eq 'finishing'
+  }
+  $dailyHours = @(7,13,19)
+  $script:testBusy = $true
+  Test-Case 'cleanup requires success and every current file' {
+    if (Test-VersionRemoval 'run' @('run') @(@{Path='online/a'}) @('online/a')) { return $false }
+    $files = @(@{Path='online-changed/a'},@{Path='folders/Documents/b'})
+    $current = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    [void]$current.Add('online/a')
+    if (Test-VersionRemoval '2026-12-17_110000' @('2026-12-17_110000') $files $current) { return $false }
+    [void]$current.Add('folders/Documents/b')
+    if (Test-VersionRemoval '2026-12-17_110000' @('other') $files $current) { return $false }
+    Test-VersionRemoval '2026-12-17_110000' @('2026-12-17_110000') $files $current
+  }
+  Test-Case 'retention always keeps the newest snapshots of every set' {
+    $list = foreach ($n in 1..8) {
+      foreach ($tag in 'windows','wsl') {
+        @{id=('{0:x64}' -f ($n * 16 + $tag.Length)); hostname='device'; tags=@('device',$tag); time=([datetime]'2026-01-01').AddDays($n).ToString('o')}
+      }
+    }
+    $gone = @(Get-ExpiredSnapshots $list ([datetime]'2027-01-01') 5)
+    if ($gone.Count -ne 6) { return $false }
+    if (@(Get-ExpiredSnapshots $list ([datetime]'2026-01-03T12:00:00') 5).Count -ne 4) { return $false }
+    try { Get-ExpiredSnapshots @(@{id='x'; time='2026-01-01'}) ([datetime]'2027-01-01') 5; $false } catch { $true }
+  }
+  Test-Case 'schedule gates retries and honors the configured interval' {
+    $time = [datetime]'2026-12-17T11:00:00'
+    if (Test-BackupDue $time $time.AddHours(-7) 'ok') { return $false }
+    if (!(Test-BackupDue $time $time.AddHours(-8) 'ok')) { return $false }
+    $intervalHours = 0
+    $dailyHours = @(5,11)
+    if (Test-BackupDue $time $time.AddHours(-6) 'ok') { return $false }
+    if (Test-BackupDue $time.AddHours(1) $null 'failed') { return $false }
+    Test-BackupDue $time $null 'failed'
+  }
+  Test-Case 'interrupted runs retry at the next trigger' {
+    function Get-Date { [datetime]'2026-12-17T11:00:00' }
+    $s = @{State='unfinished'; Anchor=(Get-Date).AddHours(-1); LastOk=(Get-Date)}
+    if ((Next-Backup $s) -ne (Get-Date).AddHours(1)) { return $false }
+    $intervalHours = 0
+    (Next-Backup $s) -eq (Get-Date).AddHours(2)
+  }
+  Test-Case 'stopped first run uses retained checkpoint without tray history' {
+    function Get-Date { [datetime]'2026-12-17T11:00:00' }
+    function Read-Text($path) {
+      if ($path -eq $statusPath) {
+        '{"state":"stopped","run_id":"2026-12-17_110000","started":"2026-12-17T11:00:00","finished":"2026-12-17T11:00:00","checkpoint":"2026-12-17T10:00:00"}'
+      }
+    }
+    function Get-BackupTaskRunning { $false }
+    $s = Get-Status
+    if ((Next-Backup $s) -ne (Get-Date).AddHours(7)) { return $false }
+    $intervalHours = 0
+    (Next-Backup $s) -eq (Get-Date).Date.AddDays(1).AddHours(7)
+  }
+  Test-Case 'busy task after interruption' {
+    function Test-RunOwner($record) { return $false }
+    $s = Get-Status
+    $s.State -eq 'starting' -and $s.Unfinished -and !$s.Id
+  }
+  Test-Case 'status.json' {
+    function Test-RunOwner($record) { return $true }
+    $s = Get-Status
+    $s.State -eq 'running' -and $s.Copy -and $s.Id -eq '2026-12-17_130000'
+  }
+  Test-Case 'check.json without backup' {
+    $statusPath = Join-Path $LogDir 'absent.json'
+    $script:testBusy = $false
+    $s = Get-Status
+    $s.State -eq 'check' -and $s.CheckId -eq '2026-12-16T21:15:00+01:00'
+  }
+  Test-Case 'busy task with a previous success' {
+    function Read-Text($path) {
+      if ($path -eq $statusPath) { '{"state":"ok","run_id":"2026-12-16_190000","finished":"2026-12-16T19:24:00+01:00"}' }
+    }
+    $script:testBusy = $true
+    (Get-Status).State -eq 'starting'
+  }
+  Test-Case 'confirmed stop after a success' {
+    function Read-Text($path) {
+      if ($path -eq $statusPath) {
+        '{"state":"stopped","run_id":"2026-12-17_130000","started":"2026-12-17T13:00:00+01:00","finished":"2026-12-17T13:10:00+01:00","last_ok":"2026-12-16T19:24:00+01:00"}'
+      }
+    }
+    $script:testBusy = $false
+    (Get-Status).State -eq 'stopped'
+  }
+  Test-Case 'overdue without a record' {
+    function Read-Text($path) { return }
+    $script:testBusy = $false
+    $script:firstSeen = (Get-Date).AddDays(-4)
+    (Get-Status).State -eq 'old'
+  }
+  Test-Case 'rclone stats and copied file' {
+    $record = Read-Text $statusPath | ConvertFrom-Json
+    $record.log = Join-Path $LogDir "$($record.run_id).log"
+    $s = @{}
+    Read-Progress $record $s
+    Read-Progress $record $s
+    $s.Percent -eq 25 -and $s.Eta -eq '90001' -and $s.Files[0] -eq 'Documents/notes.txt' -and
+      $s.Files[1] -eq 'Pictures/Summer & sea.jpg' -and $s.TotalGB -eq (4.0).ToString('0.0')
+  }
+  Test-Case 'restic status' {
+    $id = '2026-12-17_140000'
+    $s = @{}
+    Read-Progress @{run_id=$id;log=(Join-Path $LogDir "$id.log");phase='windows';offset=0} $s
+    $s.Percent -eq 50 -and $s.Eta -eq '60' -and $s.Files[0] -eq 'report.pdf' -and
+      $s.DoneGB -eq (1.0).ToString('0.0')
+  }
+  function Read-Capture($id) {
+    $LogDir = Join-Path $LogDir 'real'
+    $s = @{}
+    Read-Progress @{run_id=$id;log=(Join-Path $LogDir "$id.log");phase='sample';offset=0} $s
+    return $s
+  }
+  Test-Case 'captured empty copy' {
+    $s = Read-Capture 'rclone-json'
+    $tail.stats.checks -eq 3 -and $tail.stats.errors -eq 0 -and $s.Percent -eq -1 -and !$s.Eta
+  }
+  Test-Case 'captured copy retries' {
+    $s = Read-Capture 'rclone-json-transfer'
+    $tail.lastError -like 'Attempt 3/3*' -and $tail.stats.errors -eq 1 -and
+      $tail.stats.lastError -eq 'directory not found' -and !$s.Files.Count -and !$s.Eta -and $s.Percent -eq -1
+  }
+  Test-Case 'captured restic initial status with BOM' {
+    $s = Read-Capture 'restic-json'
+    $s.Percent -eq 0 -and $s.DoneGB -eq (0.0).ToString('0.0') -and !$s.Eta
+  }
+  Test-Case 'an absurd first estimate is not shown' {
+    Set-Progress 350 80000000000 21531634929 @()
+    if ($tail.eta -ne '') { return $false }
+    Set-Progress 40000000000 80000000000 172800 @()
+    $tail.eta -eq '172800' -and (Format-Eta $tail.eta) -like '48 *'
+  }
+  Test-Case 'Windows process creation time matches owner ticks' {
+    Test-RunOwner @{owner=$PID; owner_start=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks.ToString()}
+  }
+  Test-Case '18 December elevated run, phase offsets and completion' {
+    $dutch = $false
+    $W = @{StepGames='Games'; StepWait='Wait'; StepWindows='Windows'; StepWsl='WSL'}
+    $LogDir = Join-Path $LogDir 'real'
+    $id = '2026-12-18_000349'
+    $script:testBusy = $true
+    function Get-Date { [datetime]'2026-12-18T00:08:00+01:00' }
+    function Get-Process { @{StartTime=$null} }
+    function Get-CimInstance {
+      @{Name='powershell.exe'; CreationDate=[datetime]::new(639331454288221580,[DateTimeKind]::Utc)}
+    }
+    $sample = @{run_id=$id; state='running'; started='2026-12-18T00:03:49.3101335+01:00'
+      owner=35796; owner_start='639331454288221588'; log=(Join-Path $LogDir "$id.log")}
+    function Read-Text($path) { if ($path -eq $statusPath) { $sample | ConvertTo-Json } }
+    foreach ($phase in 'games','wait','windows','wsl','finishing') {
+      $sample.phase = $phase
+      $sample.offset = @{games=80; wait=169; windows=432; wsl=1344; finishing=1935}[$phase]
+      $s = Get-Status
+      if ($phase -eq 'finishing') { if ($s.State -ne 'cleanup') { return $false }; continue }
+      if ($s.State -ne 'running' -or $s.Step -ne $phase -or $s.Unfinished) { throw "Wrong phase $phase" }
+      if ($phase -eq 'windows' -and ($s.Percent -ne 59 -or $s.Eta -ne '41')) { return $false }
+      if ($phase -eq 'wsl' -and $s.Percent -ne -1) { return $false }
+    }
+    $sample.owner_start = '639331454288221600'
+    if (Test-RunOwner $sample) { return $false }
+    $script:testBusy = $false
+    $sample.state = 'ok'
+    $sample.finished = $sample.last_ok = '2026-12-18T00:07:17.4459715+01:00'
+    $sample.result = @{new=25678; changed=6336}
+    $s = Get-Status
+    $s.State -eq 'ok' -and $s.New -eq 25678 -and $s.Changed -eq 6336
+  }
+  Test-Case 'only the overdue reminder is sent' {
+    function Send-Reminder($id) { $id }
+    function Get-Date { [datetime]'2026-12-18T10:00:00' }
+    $s = @{State='failed'; CheckId='check'; FullPct=90; LastOk=(Get-Date).AddDays(-2)}
+    if (@(Notify $s).Count) { return $false }
+    $s.State='unfinished'; $s.LastOk=(Get-Date).AddDays(-3)
+    (@(Notify $s) -join ',') -eq 'old 2026-12-18'
+  }
+  Test-Case 'SFTP pack listing uses bytes and rejects incomplete rows' {
+    $name = 'a' * 64
+    foreach ($links in '1','?') {
+      if ((Get-PackBytes "-rw-------    $links 101      101      67000000 Dec 18 00:01 data/aa/$name") -ne 67000000) { return $false }
+    }
+    try { Get-PackBytes 'incomplete'; return $false } catch { $_.Exception.Message -eq 'Unexpected SFTP data listing' }
+  }
+  Test-Case 'only current successful measurements count toward the cloud warning' {
+    $script:testBusy = $false
+    function Get-Date { [datetime]'2026-12-18T10:00:00' }
+    function Read-Text($path) {
+      if ($path -eq $statusPath) {
+        '{"state":"ok","run_id":"2026-12-18_080000","started":"2026-12-18T08:00:00","finished":"2026-12-18T09:00:00","last_ok":"2026-12-18T09:00:00"}'
+      } elseif ($path -eq $usagePath) { "810000000000 $measurement" }
+    }
+    $measurement='2026-12-18T08:55:00'
+    if ((Get-Status).State -ne 'full') { return $false }
+    $quota=$null
+    $s=Get-Status
+    if ($s.State -ne 'ok' -or $s.UsedBytes -ne 810000000000 -or $s.FullPct) { return $false }
+    $measurement='2026-12-18T07:55:00'
+    $null -eq (Get-Status).UsedBytes
+  }
+  Test-Case 'storage uses the configured capacity independently of language' {
+    $dutch = $false
+    $s = @{UsedBytes=225000000000}
+    if ((Format-StorageBytes 4000000) -ne '4 MB') { return $false }
+    $quota = 5000000000000
+    if ((Format-Usage $s) -ne 'Used 225 GB of 5 TB') { return $false }
+    $quota = $null
+    (Format-Usage $s) -eq "Used: 225 GB (this backup's data)" -and (Format-Usage @{}) -eq "Used: unknown (this backup's data)"
+  }
+  Test-Case 'snapshot example has no assumed capacity' {
+    $example = Read-Settings (Join-Path $PSScriptRoot '..\examples\snapshot.json')
+    !$example.copy -and $example.boxBytes -eq 'unknown' -and $example.sources.Count -eq 1
+  }
+  Test-Case 'snapshot lists preserve literal paths and include redirected folders' {
+    $config = Read-Settings (Join-Path $PSScriptRoot '..\examples\snapshot-wsl.json')
+    $base = $config.dataDirectory
+    $run = @{result=@{missing=0}}
+    function Get-Content($LiteralPath,$Encoding,$ErrorAction) {
+      if ($LiteralPath -ne "$base\include.txt" -or $Encoding -ne 'UTF8' -or $ErrorAction -ne 'Stop') { throw 'Wrong list settings' }
+      '  # ignored', ' ', " $HOME\Documents ", 'C:\%TEMP%[1]', 'C:\absent'
+    }
+    function Test-Path($LiteralPath) { $LiteralPath -ne 'C:\absent' }
+    function Get-ProfileFolders { @{path="$HOME\Documents"}; @{path='D:\Docs'} }
+    function Log {}
+    $paths = @(Get-IncludedPaths)
+    $run.result.missing -eq 1 -and ($paths -join ',') -eq "$HOME\Documents,D:\Docs,C:\%TEMP%[1]"
+  }
+  Test-Case 'reject ambiguous lists, copy lists and paths outside the data directory' {
+    foreach ($file in 'snapshot.json','copy.json') {
+      $settings = Read-Settings (Join-Path $PSScriptRoot "..\examples\$file")
+      $settings | Add-Member -NotePropertyName includeFile -NotePropertyValue 'include.txt'
+      try { Confirm-Settings $settings; return $false } catch { if ($_ -notlike '*includeFile*') { throw } }
+    }
+    $settings = Read-Settings (Join-Path $PSScriptRoot '..\examples\snapshot-wsl.json')
+    $settings.includeFile = '..\list.txt'
+    try { Confirm-Settings $settings; return $false } catch { $_ -like '*includeFile*' }
+  }
+  Test-Case 'two sets require all listed paths and one successful summary each before retention' {
+    $config = Read-Settings (Join-Path $PSScriptRoot '..\examples\snapshot-wsl.json')
+    $config.weeklyRetention = $true  # Retention is mocked below.
+    $lud = $config.gameBackup
+    $box = $null
+    function Ludusavi { $run.games = $true; 'done' }
+    function Require-Tool {}
+    function Set-Phase($phase) { $run.phase = $phase }
+    function Get-IncludedPaths { if (!$run.games) { throw 'Expected game backup first' }; 'C:\Docs' }
+    function Save-Text {}
+    function Log {}
+    function Measure-RepositoryUsage {}
+    function Add-VerifiedLine {}
+    function Update-Retention { $run.pruned = $true }
+    function Invoke-Tool($exe,$argv,[switch]$Summary) {
+      $script:code = 0
+      if ($run.phase -eq 'wsl' -and $case -eq 'failed') { $script:code = 3 }
+      if ($case -eq 'duplicate') {
+        if ($run.phase -eq 'wsl') { $run.result.summaries += 2 }
+      } else { $run.result.summaries++ }
+    }
+    foreach ($case in 'failed','missing','duplicate','success') {
+      $run = @{result=@{missing=[int]($case -eq 'missing'); summaries=0}}
+      try { Invoke-SnapshotBackup } catch {
+        if ($case -eq 'success' -or $_ -notmatch 'incomplete|Missing backup summary') { throw }
+      }
+      if ($null -eq $run.result.wsl -or [bool]$run.pruned -ne ($case -eq 'success')) { return $false }
+    }
+    $true
+  }
+  Test-Case 'reject ambiguous schedules and string retention flags' {
+    $settings = Read-Settings $configPath
+    $settings.schedule | Add-Member -NotePropertyName dailyHours -NotePropertyValue @(6,18)
+    try { Confirm-Settings $settings; return $false }
+    catch { if ($_ -notlike '*one schedule*') { throw } }
+    $settings = Read-Settings $configPath
+    $settings | Add-Member -NotePropertyName weeklyRetention -NotePropertyValue 'false'
+    try { Confirm-Settings $settings; return $false }
+    catch { $_ -like '*weeklyRetention*' }
+  }
+  Test-Case 'disabled reminders' {
+    function Send-Reminder { throw 'Unexpected reminder' }
+    $config = @{notifications=@{reminders=$false}}
+    @(Notify @{State='old'; LastOk=(Get-Date).AddDays(-10)}).Count -eq 0
+  }
+  Test-Case 'failure describes the failed set without exposing log text' {
+    $dutch = $false
+    $reason = Get-FailureKind 'connection refused at private-host'
+    $text = Format-Failure @{result=@{reason=$reason; windows=1}}
+    $text -match 'connect' -and $text -notmatch 'private-host' -and
+      (Format-Failure @{result=@{windows=0; wsl=3}}) -match 'WSL.*3'
+  }
+  Test-Case 'stop preserves the checkpoint and lets the next run advance' {
+    $run = @{started='first'; phase='windows'; state='running'}
+    $previous = @{last_ok='previous'}
+    $initialCheckpoint = 'previous'
+    $log = Join-Path $LogDir '2026-12-17_140000.log'
+    function Read-Text { 'first' }
+    function Save-State { $run.saved = $run.state }
+    try { Set-Phase 'wsl'; return $false }
+    catch [OperationCanceledException] { Finish-Record 'stopped' }
+    if ($run.saved -ne 'stopped' -or $run.checkpoint -ne 'previous' -or !$run.finished) { return $false }
+    $run = @{started='second'; state='running'; phase='starting'}
+    Set-Phase 'windows'
+    $run.saved -eq 'running' -and $run.phase -eq 'windows'
+  }
+  Test-Case 'Dutch copy failure and box usage' {
+    $dutch = $true
+    $s = @{UsedBytes=800000000000; UsageDate=(Get-Date)}
+    (Format-Failure @{result=@{device=5}}) -match 'Lokale mappen.*5' -and
+      (Format-Usage $s) -eq 'Gebruikt 800 GB van 1 TB'
+  }
+  Test-Case 'headless status refresh leaves the error log empty' {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+    [void][IO.Directory]::CreateDirectory($dir)
+    try {
+      Copy-Item -LiteralPath $PSCommandPath,"$PSScriptRoot\backup-common.ps1" -Destination $dir
+      Copy-Item -LiteralPath $configPath -Destination "$dir\config.local.json"
+      [void][IO.Directory]::CreateDirectory("$dir\logs")
+      Copy-Item -LiteralPath "$LogDir\status.json" -Destination "$dir\logs"
+      # Require a completed refresh even if conhost exits successfully without running the script.
+      @'
+param($file)
+$ErrorActionPreference = 'Stop'
+# An interactive parent can leave conhost with a working buffer. Also replay
+# the scheduled-task cmdlet failure seen when the logon task has no reader.
+if ($file -eq 'replay.json') {
+  function Get-ScheduledTask { throw 'EndProcessing: console output buffer unavailable (0xE9)' }
+}
+& "$PSScriptRoot\tray.ps1" -Demo -Check -LogDir "$PSScriptRoot\logs" |
+  Set-Content -LiteralPath "$PSScriptRoot\$file" -Encoding UTF8
+'@ | Set-Content -LiteralPath "$dir\refresh.ps1" -Encoding UTF8
+      foreach ($file in 'snapshot.json','replay.json') {
+        $argsLine = '--headless powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File "{0}\refresh.ps1" {1}' -f $dir,$file
+        $child = Start-Process conhost.exe -ArgumentList $argsLine -WindowStyle Hidden -Wait -PassThru
+        $logFile = "$dir\tray-error.log"
+        if ([IO.File]::Exists($logFile) -and [IO.File]::ReadAllText($logFile).Length) {
+          throw [IO.File]::ReadAllText($logFile)
+        }
+        if ($child.ExitCode) { throw "conhost exited with $($child.ExitCode)" }
+        $snapshot = [IO.File]::ReadAllText("$dir\$file") | ConvertFrom-Json
+        if ($snapshot.State -notin 'unfinished','starting') { throw "$file status was $($snapshot.State)" }
+      }
+      $true
+    } finally { Remove-Item -LiteralPath $dir -Recurse -Force }
+  }
+  if ($script:failures) { exit 1 }
+  exit 0
+}
+
+# Check reminder identities every refresh, even when the icon stays the same.
+$script:notes = @{}
+$script:firstSeen = $null
+if (!$Demo -and (Test-Path -LiteralPath $NoteFile)) {
+  foreach ($note in (Get-Content -LiteralPath $NoteFile -Encoding UTF8)) {
+    $script:notes[$note]=$true
+    if ($note -match '^first (.+)$') { $script:firstSeen = [datetime]$Matches[1] }
+  }
+}
+if ($Check) { Get-Status | ConvertTo-Json -Depth 3; exit 0 }
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -Namespace BackupTray -Name Native -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
+[void][BackupTray.Native]::SetProcessDPIAware()
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+$mutexName = 'Local\BackupTray'
+if ($Demo) { $mutexName = 'Local\BackupTrayDemo' }
+$script:mutex = New-Object System.Threading.Mutex($false, $mutexName)
+if (-not $Check -and -not $script:mutex.WaitOne(0)) { exit 0 }   # -Check only reads, so it may run beside the icon
+
+# Demo: every look in turn, 12 seconds each
+$script:demoStart = Get-Date
+function Get-DemoStatus {
+  $sec = ((Get-Date) - $script:demoStart).TotalSeconds
+  $phase = [int][math]::Floor($sec / 12) % 4
+  $yesterday = (Get-Date).Date.AddDays(-1).AddHours(19).AddMinutes(11)
+  $s = @{ State = 'ok'; Step = ''; Percent = -1; DoneGB = ''; TotalGB = ''; Eta = ''; Files = @()
+          Anchor = $yesterday; LastOk = $yesterday; LastEnd = $yesterday; LastFailed = $false; New = 1204; Changed = 87; Minutes = 12 }
+  switch ($phase) {
+    0 { $pct = [int](40 + ($sec % 12) * 4)
+        $s.State = 'running'; $s.Step = $W.StepAll; $s.Percent = $pct
+        $s.DoneGB = (6.1 * $pct / 100).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture); $s.TotalGB = '6.1'
+        $s.Eta = '0:{0:00}:{1:00}' -f [int](30 - $pct / 4), 10
+        $s.Files = $demoFiles }
+    1 { $s.UsedBytes = 225000000000; $s.UsageDate = $yesterday }
+    2 { $s.Reason = Format-Failure @{result=@{device=5; wsl=3}}; $s.State = 'failed'; $s.LastFailed = $true; $s.LastEnd = (Get-Date).AddMinutes(-5) }
+    3 { $s.State = 'old'; $s.LastOk = (Get-Date).AddDays(-4); $s.LastEnd = $s.LastOk }
+  }
+  return $s
+}
+
+# Theme: dark, like Windows 11's own flyouts
+function C([int]$r, [int]$g, [int]$b) { [System.Drawing.Color]::FromArgb($r, $g, $b) }
+$colorBg = C 43 43 43; $colorCard = C 50 50 50; $colorLine = C 61 61 61; $colorTrack = C 69 69 69
+$colorText = C 255 255 255; $colorSub = C 197 197 197; $colorAccent = C 96 205 255; $colorWarn = C 255 179 71
+$colorOff = C 55 55 55; $colorOffText = C 138 138 138; $colorOnText = [System.Drawing.Color]::Black
+$lightTheme = $false
+try { $lightTheme = (Get-ItemPropertyValue $themePath SystemUsesLightTheme) -eq 1 } catch { Write-Err "Display: $_" }
+if ($lightTheme) {   # like Windows 11's light flyouts
+  $colorBg = C 249 249 249; $colorCard = C 255 255 255; $colorLine = C 229 229 229; $colorTrack = C 214 214 214
+  $colorText = C 27 27 27; $colorSub = C 93 93 93; $colorAccent = C 0 95 184; $colorWarn = C 157 93 0
+  $colorOff = C 229 229 229; $colorOffText = C 120 120 120; $colorOnText = [System.Drawing.Color]::White
+}
+
+# Icons: a box with a lid, and in it a turning circle, a tick or an exclamation mark
+$light = $lightTheme
+$trayInk = $colorText; $trayWarn = $colorWarn; $trayBlue = $colorAccent
+if ($light) { $trayInk = C 27 27 27; $trayWarn = C 179 89 0; $trayBlue = C 0 95 184 }
+
+function New-Pt([double]$x, [double]$y) { New-Object System.Drawing.PointF([single]$x, [single]$y) }
+
+function New-Box([int]$size, [string]$glyph, [int]$angle, $ink, $blue, $amber) {
+  $bmp = New-Object System.Drawing.Bitmap($size, $size)
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.SmoothingMode = 'AntiAlias'
+  $g.ScaleTransform([single]($size / 24.0), [single]($size / 24.0))
+  $w = 2.0; if ($size -ge 24) { $w = 1.6 }
+  $pen = New-Object System.Drawing.Pen($ink, [single]$w)
+  $pen.LineJoin = 'Round'
+  $g.DrawRectangle($pen, [single]2.5, [single]3.0, [single]19.0, [single]5.0)
+  $g.DrawLines($pen, [System.Drawing.PointF[]]@((New-Pt 4 8), (New-Pt 4 21), (New-Pt 20 21), (New-Pt 20 8)))
+  switch ($glyph) {
+    'spin' { $p = New-Object System.Drawing.Pen($blue, [single]2.4); $p.StartCap = 'Round'; $p.EndCap = 'Round'
+             $g.DrawArc($p, [single]8.5, [single]11.0, [single]7.0, [single]7.0, [single]$angle, [single]270) }
+    'tick' { $p = New-Object System.Drawing.Pen($ink, [single]2.4); $p.StartCap = 'Round'; $p.EndCap = 'Round'; $p.LineJoin = 'Round'
+             $g.DrawLines($p, [System.Drawing.PointF[]]@((New-Pt 8.5 14.8), (New-Pt 11 17.3), (New-Pt 15.8 12))) }
+    'warn' { $p = New-Object System.Drawing.Pen($amber, [single]2.6); $p.StartCap = 'Round'; $p.EndCap = 'Round'
+             $g.DrawLine($p, [single]12, [single]11.0, [single]12, [single]15.2)
+             $g.FillEllipse((New-Object System.Drawing.SolidBrush($amber)), [single]10.6, [single]16.6, [single]2.8, [single]2.8) }
+  }
+  $g.Dispose()
+  return $bmp
+}
+function New-TrayIcon([string]$glyph, [int]$angle) {
+  $size = [System.Windows.Forms.SystemInformation]::SmallIconSize.Width
+  if ($size -lt 16) { $size = 16 }
+  return [System.Drawing.Icon]::FromHandle((New-Box $size $glyph $angle $trayInk $trayBlue $trayWarn).GetHicon())
+}
+
+$Icons = @{ ok = (New-TrayIcon 'tick' 0); warn = (New-TrayIcon 'warn' 0); none = (New-TrayIcon 'none' 0) }
+$Spin = @(); for ($a = 0; $a -lt 360; $a += 45) { $Spin += (New-TrayIcon 'spin' $a) }
+
+# The window that opens on a click
+$k = 1.0
+try { $gg = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero); $k = $gg.DpiX / 96.0; $gg.Dispose() } catch { Write-Err "Display: $_" }
+function Px([double]$n) { [int][math]::Round($n * $k) }
+$IW = Px 330      # inner width
+$Big = @{ ok = (New-Box (Px 28) 'tick' 0 $colorText $colorAccent $colorWarn); warn = (New-Box (Px 28) 'warn' 0 $colorText $colorAccent $colorWarn); none = (New-Box (Px 28) 'none' 0 $colorText $colorAccent $colorWarn) }
+$BigSpin = @(); for ($a = 0; $a -lt 360; $a += 45) { $BigSpin += (New-Box (Px 28) 'spin' $a $colorText $colorAccent $colorWarn) }
+
+Add-Type -Namespace BackupTray -Name Dwm -MemberDefinition '[DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(System.IntPtr h, int a, ref int v, int s);'
+
+function F([single]$size, [string]$style = 'Regular', [string]$family = 'Segoe UI') {
+  New-Object System.Drawing.Font($family, $size, [System.Drawing.FontStyle]$style)
+}
+function Pad([int]$l, [int]$t, [int]$r, [int]$b) { New-Object System.Windows.Forms.Padding((Px $l), (Px $t), (Px $r), (Px $b)) }
+function New-Text([single]$size, $color, [string]$style = 'Regular') {
+  $l = New-Object System.Windows.Forms.Label
+  $l.UseMnemonic = $false
+  $l.AutoSize = $true; $l.Font = F $size $style; $l.ForeColor = $color; $l.BackColor = [System.Drawing.Color]::Transparent
+  $l.Margin = Pad 0 0 0 0
+  return $l
+}
+function Enable-Buffering($control) {
+  $property = [System.Windows.Forms.Control].GetProperty('DoubleBuffered',[System.Reflection.BindingFlags]'Instance,NonPublic')
+  $property.SetValue($control,$true,$null)
+}
+function New-Stack {
+  $p = New-Object System.Windows.Forms.TableLayoutPanel
+  Enable-Buffering $p
+  $p.ColumnCount = 1; $p.AutoSize = $true; $p.AutoSizeMode = 'GrowAndShrink'; $p.Margin = Pad 0 0 0 0; $p.Padding = Pad 0 0 0 0
+  return $p
+}
+
+$form = New-Object System.Windows.Forms.Form
+Enable-Buffering $form
+$form.FormBorderStyle = 'None'
+$form.ShowInTaskbar = $false
+$form.TopMost = $true
+$form.StartPosition = 'Manual'
+$form.BackColor = $colorBg
+$form.ForeColor = $colorText
+$form.AutoSize = $true
+$form.AutoSizeMode = 'GrowAndShrink'
+$form.Font = F 10
+
+$root = New-Stack
+$root.Padding = Pad 20 20 20 16
+$form.Controls.Add($root)
+
+# Header: icon, title, subtitle
+$head = New-Object System.Windows.Forms.TableLayoutPanel
+Enable-Buffering $head
+$head.ColumnCount = 2; $head.AutoSize = $true; $head.Margin = Pad 0 0 0 14
+$pic = New-Object System.Windows.Forms.PictureBox
+$pic.Size = New-Object System.Drawing.Size((Px 28), (Px 28)); $pic.Margin = Pad 0 2 12 0
+$titles = New-Stack
+$lTitle = New-Text 11.5 $colorText 'Bold'
+$lSub = New-Text 9 $colorSub
+$lSub.MaximumSize = New-Object System.Drawing.Size(($IW - (Px 40)), 0)
+$titles.Controls.Add($lTitle); $titles.Controls.Add($lSub)
+$head.Controls.Add($pic, 0, 0); $head.Controls.Add($titles, 1, 0)
+$root.Controls.Add($head)
+
+# Progress: a thin bar and one line under it
+$prog = New-Stack; $prog.Margin = Pad 0 0 0 14
+$track = New-Object System.Windows.Forms.Panel
+$track.Size = New-Object System.Drawing.Size($IW, (Px 4)); $track.BackColor = $colorTrack; $track.Margin = Pad 0 0 0 8
+$fill = New-Object System.Windows.Forms.Panel
+$fill.BackColor = $colorAccent; $fill.Location = New-Object System.Drawing.Point(0, 0); $fill.Size = New-Object System.Drawing.Size(0, (Px 4))
+$track.Controls.Add($fill)
+$progLine = New-Object System.Windows.Forms.Panel
+$progLine.Size = New-Object System.Drawing.Size($IW, (Px 18)); $progLine.Margin = Pad 0 0 0 0
+$lAmount = New-Text 9 $colorSub; $lAmount.Dock = 'Left'
+$lLeft = New-Text 9 $colorSub; $lLeft.Dock = 'Right'
+$progLine.Controls.Add($lLeft); $progLine.Controls.Add($lAmount)
+$prog.Controls.Add($track); $prog.Controls.Add($progLine)
+$root.Controls.Add($prog)
+
+# Files being sent, in a card
+$filesCard = New-Stack; $filesCard.BackColor = $colorCard; $filesCard.Padding = Pad 12 10 12 10; $filesCard.Margin = Pad 0 0 0 14
+$lSending = New-Text 9 $colorSub; $lSending.Text = $W.SendingNow; $lSending.Margin = Pad 0 0 0 4
+$filesCard.Controls.Add($lSending)
+$fileLabels = @()
+for ($i = 0; $i -lt 4; $i++) {
+  $l = New-Object System.Windows.Forms.Label
+  $l.UseMnemonic = $false
+  $l.AutoSize = $false; $l.AutoEllipsis = $true; $l.Size = New-Object System.Drawing.Size(($IW - (Px 24)), (Px 18))
+  $l.Font = F 9 'Regular' 'Cascadia Mono'; $l.ForeColor = $colorText; $l.Margin = Pad 0 2 0 0
+  $filesCard.Controls.Add($l); $fileLabels += $l
+}
+$root.Controls.Add($filesCard)
+
+# After a backup: two tiles
+$tiles = New-Object System.Windows.Forms.TableLayoutPanel
+Enable-Buffering $tiles
+$tiles.ColumnCount = 2; $tiles.AutoSize = $true; $tiles.Margin = Pad 0 0 0 12
+function New-Tile([string]$label) {
+  $t = New-Stack; $t.BackColor = $colorCard; $t.Padding = Pad 12 10 12 10; $t.Margin = Pad 0 0 8 0
+  $t.MinimumSize = New-Object System.Drawing.Size((($IW - (Px 8)) / 2), 0)
+  $n = New-Text 15 $colorText 'Bold'; $d = New-Text 9 $colorSub; $d.Text = $label
+  $t.Controls.Add($n); $t.Controls.Add($d)
+  return @{ Panel = $t; Number = $n }
+}
+$tNew = New-Tile $W.NewFiles; $tChanged = New-Tile $W.ChangedFiles
+$tChanged.Panel.Margin = Pad 0 0 0 0
+$tiles.Controls.Add($tNew.Panel, 0, 0); $tiles.Controls.Add($tChanged.Panel, 1, 0)
+$root.Controls.Add($tiles)
+$lNext = New-Text 9 $colorSub; $lNext.Margin = Pad 0 0 0 14
+$lNext.MaximumSize = New-Object System.Drawing.Size($IW, 0)
+$root.Controls.Add($lNext)
+$lUsage = New-Text 9 $colorSub
+$lUsage.MaximumSize = New-Object System.Drawing.Size($IW, 0)
+$lUsage.Margin = Pad 0 0 0 14
+$root.Controls.Add($lUsage)
+
+# Line, then last backup and the button
+$sep = New-Object System.Windows.Forms.Panel
+$sep.Size = New-Object System.Drawing.Size($IW, 1); $sep.BackColor = $colorLine; $sep.Margin = Pad 0 0 0 12
+$root.Controls.Add($sep)
+$foot = New-Object System.Windows.Forms.Panel
+$foot.Size = New-Object System.Drawing.Size($IW, (Px 36)); $foot.Margin = Pad 0 0 0 0
+$lLast = New-Text 9 $colorSub
+$btn = New-Object System.Windows.Forms.Button
+$btn.Text = $W.Now; $btn.FlatStyle = 'Flat'; $btn.FlatAppearance.BorderSize = 0
+$btn.Font = F 9.5 'Bold'; $btn.Size = New-Object System.Drawing.Size((Px 140), (Px 36)); $btn.Cursor = 'Hand'
+$btn.Dock = 'Right'
+$lLast.Dock = 'Left'; $lLast.AutoSize = $false; $lLast.TextAlign = 'MiddleLeft'; $lLast.Size = New-Object System.Drawing.Size(($IW - (Px 130)), (Px 36))
+$foot.Controls.Add($lLast); $foot.Controls.Add($btn)
+$root.Controls.Add($foot)
+
+$script:requestPending = $false
+$script:status = $null
+$script:bigFrame = 0
+
+function Format-Next($t) {
+  $now = Get-Date; $hm = $t.ToString('HH:mm')
+  if ($t.Date -eq $now.Date) { return ($W.Today -f $hm) }
+  if ($t.Date -eq $now.Date.AddDays(1)) { return ($W.Tomorrow -f $hm) }
+  return $t.ToString('d MMM') + $W.At + $hm
+}
+function Set-ControlValue($control,$property,$value) {
+  if ($control.$property -cne $value) { $control.$property = $value }
+}
+function Set-Button([bool]$on) {
+  Set-ControlValue $btn 'Enabled' ($on)
+  if ($on) { Set-ControlValue $btn 'BackColor' ($colorAccent); Set-ControlValue $btn 'ForeColor' ($colorOnText) }
+  else { Set-ControlValue $btn 'BackColor' ($colorOff); Set-ControlValue $btn 'ForeColor' ($colorOffText) }
+}
+
+function Update-Form($s) {
+  $form.SuspendLayout()
+  $root.SuspendLayout()
+  try {
+    $starting = $s.State -eq 'starting'
+    $isRun = $s.State -eq 'running'
+    $isOk = $s.State -eq 'ok'
+    switch ($s.State) {
+      'cleanup' { Set-ControlValue $lTitle Text $W.Cleanup; Set-ControlValue $lSub Text '' }
+      'starting' { Set-ControlValue $lTitle 'Text' ($W.Starting); Set-ControlValue $lSub 'Text' $(if ($s.Unfinished) { $W.Unfinished } else { $W.StartingSub }) }
+      'stopped' { Set-ControlValue $lTitle 'Text' ($W.Stopped); Set-ControlValue $lSub 'Text' ($W.StopSub) }
+      'unavailable' { Set-ControlValue $lTitle 'Text' ($W.Unavailable); Set-ControlValue $lSub 'Text' ('') }
+      'running' { Set-ControlValue $lTitle 'Text' ($W.Running); Set-ControlValue $lSub 'Text' ($s.Step) }
+      'ok'      { Set-ControlValue $lTitle 'Text' ($W.Done); $subtitle = Format-When $s.LastEnd; if ($null -ne $s.Minutes) { $subtitle += $Dot + ($W.Took -f $s.Minutes) }; Set-ControlValue $lSub 'Text' ($subtitle) }
+      'failed'  { Set-ControlValue $lTitle 'Text' ($W.FailTitle); Set-ControlValue $lSub 'Text' ($s.Reason) }
+      'old'     { $title = if ($s.LastOk) { $W.OldTitle -f (Get-Days $s) } else { $W.LastNone }; Set-ControlValue $lTitle 'Text' ($title); Set-ControlValue $lSub 'Text' ($W.OldSub) }
+      'full'    { Set-ControlValue $lTitle 'Text' ($W.FullTitle); Set-ControlValue $lSub 'Text' (($W.FullSub -f $s.FullPct) + $Dot + ($W.UsageDate -f $s.UsageDate.ToString('d MMM yyyy'))) }
+      'unfinished' { Set-ControlValue $lTitle 'Text' ($W.Unfinished); Set-ControlValue $lSub 'Text' ($W.FailSub) }
+      'check' { Set-ControlValue $lTitle 'Text' ($W.CheckAttention); Set-ControlValue $lSub 'Text' ($W.FullHelp) }
+      default   { Set-ControlValue $lTitle 'Text' ($W.Unknown); Set-ControlValue $lSub 'Text' ($W.LastNone) }
+    }
+    if ($s.Stopping) { Set-ControlValue $lTitle Text $W.Stopping; Set-ControlValue $lSub Text $W.WaitStop }
+    Set-ControlValue $lUsage Text (Format-Usage $s)
+    if (-not $isRun) {
+      if ($isOk) { Set-ControlValue $pic 'Image' ($Big.ok) } elseif ($s.State -eq 'failed' -or $s.State -eq 'old' -or $s.State -eq 'full' -or $s.State -eq 'unfinished' -or $s.State -eq 'check') { Set-ControlValue $pic 'Image' ($Big.warn) } else { Set-ControlValue $pic 'Image' ($Big.none) }
+    }
+
+    Set-ControlValue $prog 'Visible' ($isRun -and ($s.Percent -ge 0 -or $s.InRestic))
+    Set-ControlValue $track 'Visible' ($s.Percent -ge 0)
+    if ($isRun) {
+      if ($s.Percent -ge 0) {
+        Set-ControlValue $fill 'Width' ([int]($IW * [math]::Min(100, $s.Percent) / 100))
+        Set-ControlValue $lAmount 'Text' (($W.Progress -f $s.DoneGB, $s.TotalGB, $s.Percent))
+        if ($s.Eta) { Set-ControlValue $lLeft 'Text' (($W.Left -f (Format-Eta $s.Eta))) } else { Set-ControlValue $lLeft 'Text' ('') }
+      } else { Set-ControlValue $fill 'Width' (0); Set-ControlValue $lAmount 'Text' ($W.Scanning); Set-ControlValue $lLeft 'Text' ('') }
+    }
+    Set-ControlValue $filesCard 'Visible' ($isRun -and $s.Files.Count -gt 0)
+    for ($i = 0; $i -lt $fileLabels.Count; $i++) {
+      if ($i -lt $s.Files.Count) {
+        $f = $s.Files[$i] -replace '^/home/[^/]+/', '~/' -replace '^/C/Users/[^/]+/', '~\'
+        Set-ControlValue $fileLabels[$i] 'Text' ($f); Set-ControlValue $fileLabels[$i] 'Visible' ($true)
+      } else { Set-ControlValue $fileLabels[$i] 'Visible' ($false) }
+    }
+    Set-ControlValue $tiles 'Visible' ($isOk -and $s.New -ne $null)
+    if ($tiles.Visible) { Set-ControlValue $tNew.Number 'Text' ($s.New.ToString('N0')); Set-ControlValue $tChanged.Number 'Text' ($s.Changed.ToString('N0')) }
+    Set-ControlValue $lNext 'Visible' ($s.VersionHint -or (!$isRun -and !$starting -and $s.State -notin 'unavailable','cleanup'))
+    if ($s.VersionHint) { Set-ControlValue $lNext 'Text' ($W.Versions) }
+    elseif ($lNext.Visible) { Set-ControlValue $lNext 'Text' ($W.Next -f (Format-Next (Next-Backup $s))) }
+    if (!$isOk -and $s.State -notin 'stopped','cleanup') {
+      if ($s.LastOk) { Set-ControlValue $lLast 'Text' ($W.Last -f (Format-When $s.LastOk)) } else { Set-ControlValue $lLast 'Text' ($W.LastNone) }
+    } else { Set-ControlValue $lLast 'Text' ('') }
+    $canStart = !$isRun -and !$s.Busy -and !$starting
+    if ($isRun) { Set-ControlValue $btn 'Text' ($W.Stop) } elseif ($s.State -in 'failed','unfinished') { Set-ControlValue $btn Text $W.Retry } else { Set-ControlValue $btn 'Text' ($W.Now) }
+    Set-Button (($canStart -or ($isRun -and !$s.Stopping -and !$s.Publishing)) -and !$script:requestPending)
+    Set-ControlValue $btn 'Visible' ($canStart -or ($isRun -and !$s.Stopping -and !$s.Publishing))
+    if ($btn.Visible) { Set-ControlValue $lLast 'Width' ($IW - (Px 150)) } else { Set-ControlValue $lLast 'Width' ($IW) }
+  } finally {
+    $root.ResumeLayout($true)
+    $form.ResumeLayout($true)
+  }
+  if ($form.Visible) { Place-Form }
+}
+
+function Place-Form {
+  $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+  $location = New-Object System.Drawing.Point(($wa.Right - $form.Width - (Px 12)), ($wa.Bottom - $form.Height - (Px 12)))
+  Set-ControlValue $form Location $location
+}
+
+function Show-Form {
+  if (((Get-Date) - $script:hiddenAt).TotalMilliseconds -lt 400) { return }   # the click that just closed it
+  $form.Opacity = 0
+  $form.Show()
+  Update-Form $script:status
+  try { $v = 2; [void][BackupTray.Dwm]::DwmSetWindowAttribute($form.Handle, 33, [ref]$v, 4)
+        $c = 0x003D3D3D; [void][BackupTray.Dwm]::DwmSetWindowAttribute($form.Handle, 34, [ref]$c, 4) } catch { Write-Err "Display: $_" }
+  $form.PerformLayout()
+  Place-Form
+  $form.Opacity = 1
+  $form.Activate()
+}
+
+$tray = New-Object System.Windows.Forms.NotifyIcon
+$tray.Icon = $Icons.none
+$tray.Text = $W.Unknown
+$menu = New-Object System.Windows.Forms.ContextMenuStrip
+$miNow = $menu.Items.Add($W.Now)
+$miQuit = $menu.Items.Add($W.Quit)
+$tray.ContextMenuStrip = $menu
+$tray.Visible = $true
+
+function Update-Tray($s) {
+  Set-ControlValue $miNow Enabled (!$s.Busy -and $s.State -ne 'running')
+  switch ($s.State) {
+    'cleanup' { $t = $W.Cleanup }
+    'starting' { $t = $W.Starting }
+    'unavailable' { $t = $W.Unavailable }
+    'running' { if ($s.Percent -ge 0) { $t = ($W.Running + ': ' + $s.Percent + '%'); if ($s.Eta) { $t += ', ' + ($W.Left -f (Format-Eta $s.Eta)) } } else { $t = $W.Running } }
+    'ok'      { $t = $W.Last -f (Format-When $s.LastEnd) }
+    'failed'  { $t = $W.FailTitle }
+    'old'     { $t = if ($s.LastOk) { $W.OldTitle -f (Get-Days $s) } else { $W.LastNone } }
+    'full'    { $t = $W.FullTitle }
+    'stopped' { $t = $W.Stopped + $Dot + ($W.Next -f (Format-Next (Next-Backup $s))) }
+    'unfinished' { $t = $W.Unfinished }
+    'check' { $t = $W.CheckAttention }
+    default   { $t = $W.LastNone }
+  }
+  if ($s.Stopping) { $t = $W.Stopping }
+  if ($t.Length -gt 63) { $t = $t.Substring(0, 63) }
+  Set-ControlValue $tray Text ($t)
+  if ($s.State -eq 'ok') { Set-ControlValue $tray Icon ($Icons.ok) }
+  elseif ($s.State -eq 'failed' -or $s.State -eq 'old' -or $s.State -eq 'full' -or $s.State -eq 'unfinished' -or $s.State -eq 'check') { Set-ControlValue $tray Icon ($Icons.warn) }
+  elseif ($s.State -ne 'running') { Set-ControlValue $tray Icon ($Icons.none) }
+}
+function Complete-Request {
+  $script:requestPending = $false
+  if (!$Demo) { $script:status = Get-Status }
+  Update-Tray $script:status
+  if ($form.Visible) { Update-Form $script:status }
+}
+function Show-RequestMessage([string]$message) {
+  [void][System.Windows.Forms.MessageBox]::Show($message, $W.Attention, 'OK', 'Information')
+}
+function Stop-Backup {
+  if ($Demo -or $script:requestPending) { return }
+  $script:requestPending = $true
+  $btn.Enabled = $false; $miNow.Enabled = $false
+  Set-ControlValue $lTitle Text $W.Stopping
+  Set-ControlValue $lSub Text $W.WaitStop
+  $form.Update()
+  try {
+    $record = Read-Text $statusPath | ConvertFrom-Json
+    if ($record.state -ne 'running' -or $record.run_id -ne $script:status.Id -or
+        $record.phase -in 'publish','finishing' -or !(Test-RunOwner $record)) { throw 'Run changed' }
+    $active = @(Get-RunningBackupTasks)
+    if ($active.Count -ne 1) { throw 'Cannot identify a single active backup task' }
+    Save-Text "$base\$stopName" $record.started
+  } catch { Write-Err "Stop backup: $_"; Show-RequestMessage $W.StopUnconfirmed }
+  finally { Complete-Request }
+}
+
+function Start-Backup {
+  if ($Demo -or $script:requestPending) { return }
+  $script:requestPending = $true
+  $btn.Enabled = $false; $miNow.Enabled = $false; $form.Refresh()
+  try {
+    $before = Read-Text $statusPath | ConvertFrom-Json
+    if (Get-BackupTaskRunning) { return }
+    Start-ScheduledTask -TaskPath '\' -TaskName $NowTask -ErrorAction Stop
+    for ($i=0; $i -lt 40; $i++) {
+      Start-Sleep -Milliseconds 200
+      $current = Read-Text $statusPath | ConvertFrom-Json
+      if ($current.run_id -and $current.run_id -ne $before.run_id) { return }
+    }
+    throw 'No new run was recorded'
+  } catch { Write-Err "Start backup: $_"; Show-RequestMessage $W.RequestFailed }
+  finally { Complete-Request }
+}
+
+$btn.Add_Click({ if ($script:status.State -eq 'running') { Stop-Backup } else { Start-Backup } })
+$miNow.Add_Click({ Start-Backup })
+$miQuit.Add_Click({ $tray.Visible = $false; $tray.Dispose(); [System.Windows.Forms.Application]::Exit() })
+$script:hiddenAt = [datetime]::MinValue
+$form.Add_FormClosing({
+  param($sender,$eventArgs)
+  if ($eventArgs.CloseReason -eq 'UserClosing') { $eventArgs.Cancel=$true; $sender.Hide() }
+})
+$form.Add_Deactivate({ $form.Hide(); $script:hiddenAt = Get-Date })
+$tray.Add_MouseClick({ param($sender, $e)
+  if ($e.Button -eq 'Left') { if ($form.Visible) { $form.Hide() } else { Show-Form } } })
+$tray.Add_BalloonTipClicked({ Show-Form })
+
+if (!$Demo -and !$script:firstSeen) {
+  $script:firstSeen = Get-Date
+  Add-Content -LiteralPath $NoteFile -Encoding UTF8 -Value "first $($script:firstSeen.ToString('o'))"
+}
+function Send-Reminder($id,$title,$message) {
+  if ($Demo -or $script:notes.ContainsKey($id)) { return }
+  $tray.ShowBalloonTip(10000,$title,$message,'Info')
+  $script:notes[$id]=$true
+  Add-Content -LiteralPath $NoteFile -Encoding UTF8 -Value $id
+}
+$script:tick = 0
+$script:frame = 0
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 150
+$timer.Add_Tick({
+  try {
+    if ($script:requestPending) { return }
+    $script:tick++
+    if ($script:tick % 13 -eq 1 -or -not $script:status) {
+      if ($Demo) { $script:status = Get-DemoStatus } else { $script:status = Get-Status }
+      $s = $script:status
+      Update-Tray $s
+      Notify $s
+      if ($form.Visible) { Update-Form $s }
+    }
+    if ($script:status.State -eq 'running') {
+      $script:frame = ($script:frame + 1) % $Spin.Count
+      $tray.Icon = $Spin[$script:frame]
+      if ($form.Visible) { $pic.Image = $BigSpin[$script:frame] }
+    }
+  } catch { Write-Err $_.Exception.Message }
+})
+$timer.Start()
+
+[System.Windows.Forms.Application]::Run((New-Object System.Windows.Forms.ApplicationContext))

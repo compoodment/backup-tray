@@ -1,0 +1,31 @@
+{
+  "language": "nl",
+  "dataDirectory": "%LOCALAPPDATA%\\Backup",
+  "repository": "rclone:destination:repository",
+  "snapshotHost": "device",
+  "boxBytes": 1000000000000,
+  "schedule": {
+    "tasks": [
+      "Scheduled backup",
+      "Manual backup"
+    ],
+    "intervalHours": 8
+  },
+  "notifications": {
+    "overdueDays": 3,
+    "storagePercent": 80,
+    "reminders": true
+  },
+  "sources": [
+    "Documents",
+    "Pictures"
+  ],
+  "copy": {
+    "source": "source:",
+    "remote": "destination:",
+    "sourceFolder": "online",
+    "deviceFolder": "folders",
+    "exclude": [],
+    "ignoreUsage": []
+  }
+}

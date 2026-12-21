@@ -1,0 +1,14 @@
+config.local.json
+/private/
+logs/
+state/
+*.tmp
+*.lock
+*.exe
+*.key
+*.pem
+*.txt
+*.log
+!src/samples/**/*.log
+
+/examples.local/

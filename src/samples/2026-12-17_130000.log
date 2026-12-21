@@ -1,0 +1,2 @@
+{"level":"notice","msg":"Transferred: 1 GiB / 4 GiB, 25%","stats":{"bytes":1073741824,"totalBytes":4294967296,"eta":90000.4,"transferring":[{"name":"Pictures/Summer & sea.jpg","size":2147483648,"percentage":50}]},"time":"2026-12-17T13:00:15+01:00"}
+{"level":"info","msg":"Copied (new)","object":"Documents/notes.txt","time":"2026-12-17T13:00:16+01:00"}
