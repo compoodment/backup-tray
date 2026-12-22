@@ -10,5 +10,7 @@ state/
 *.txt
 *.log
 !src/samples/**/*.log
+!/src/version.txt
+/src/versions/
 
 /examples.local/

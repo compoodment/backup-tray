@@ -1,5 +1,10 @@
-param([switch]$Force)
+param([switch]$Force, [string]$AppRoot)
 $ErrorActionPreference = 'Stop'
+if (!$AppRoot) {
+  $installed = & "$PSScriptRoot\installed-version.ps1"
+  if ($installed) { & "$installed\backup.ps1" @PSBoundParameters -AppRoot $PSScriptRoot; exit $LASTEXITCODE }
+  $AppRoot = $PSScriptRoot
+}
 . "$PSScriptRoot\backup-common.ps1"
 $dir = $base
 $statusPath = "$base\$logsName\$statusName"

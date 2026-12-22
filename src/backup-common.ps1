@@ -33,6 +33,9 @@ function Confirm-Settings($cfg) {
   } elseif ("$($plan.intervalHours)" -notmatch '^[1-9]\d*$') { throw 'Set dailyHours or intervalHours' }
   $rules = $cfg.notifications
   if ("$($rules.overdueDays)" -notmatch '^[1-9]\d*$' -or "$($rules.storagePercent)" -notmatch '^[1-9]\d*$' -or [int]$rules.storagePercent -gt 100 -or $rules.reminders -isnot [bool]) { throw 'Invalid notification rules' }
+  if ($null -ne $cfg.updates -and ($cfg.updates.repository -notmatch '^\w[\w.-]*/\w[\w.-]*\z' -or $cfg.updates.check -isnot [bool])) {
+    throw 'Set updates.repository to owner/name and updates.check to true or false'
+  }
   if ($cfg.copy) {
     if ($cfg.copy.source -like "$($cfg.copy.remote)*") { throw 'Use separate source and destination remotes' }
     $copy = $cfg.copy
@@ -56,7 +59,7 @@ function Confirm-Settings($cfg) {
   if ($cfg.probe -and (!$cfg.probe.host -or !$cfg.probe.port -or !$cfg.probe.alternatePort -or !$cfg.probe.alternateRepository)) { throw 'Incomplete connection probe' }
 }
 
-$configPath = Join-Path $PSScriptRoot 'config.local.json'
+$configPath = Join-Path $AppRoot 'config.local.json'
 if ($SelfTest) { $configPath = Join-Path $PSScriptRoot '..\examples\copy.json' }
 $config = Read-Settings $configPath
 $dutch = $config.language -eq 'nl'

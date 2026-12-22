@@ -11,6 +11,10 @@
     ],
     "intervalHours": 8
   },
+  "updates": {
+    "repository": "compoodment/backup-tray",
+    "check": true
+  },
   "notifications": {
     "overdueDays": 3,
     "storagePercent": 80,

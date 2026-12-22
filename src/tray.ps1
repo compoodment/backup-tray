@@ -1,9 +1,16 @@
 ﻿# Windows PowerShell 5.1. Use -Demo to preview or -Check to print a status snapshot.
-param([switch]$SelfTest, [switch]$Demo, [switch]$Check, [string]$LogDir = '')
+param([switch]$SelfTest, [switch]$Demo, [switch]$Check, [string]$LogDir = '',
+  [string]$AppRoot, [switch]$FindUpdate, [string]$PrepareUpdate, [string]$ReadyEvent) # used by updates
 # The icon runs in a hidden console: a progress bar (CIM, scheduled-task cmdlets) has no screen to draw on and throws.
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
+if (!$AppRoot) {
+  $installed = & "$PSScriptRoot\installed-version.ps1"
+  if ($installed) { & "$installed\tray.ps1" @PSBoundParameters -AppRoot $PSScriptRoot; exit $LASTEXITCODE }
+  $AppRoot = $PSScriptRoot
+}
 . "$PSScriptRoot\backup-common.ps1"
+. "$PSScriptRoot\update.ps1"
 if ($SelfTest) { $LogDir = Join-Path $PSScriptRoot 'samples' }
 if (!$LogDir) { $LogDir = "$base\$logsName" }
 $base = Split-Path -Parent ([IO.Path]::GetFullPath($LogDir))
@@ -12,8 +19,8 @@ $NowTask = $StopTasks[1]
 $statusPath = Join-Path $LogDir $statusName
 $checkPath = Join-Path $LogDir $checkName
 $usagePath = Join-Path $base $usageName
-$NoteFile = Join-Path $PSScriptRoot 'notified.txt'
-$ErrFile = Join-Path $PSScriptRoot 'tray-error.log'
+$NoteFile = Join-Path $AppRoot 'notified.txt'
+$ErrFile = Join-Path $AppRoot 'tray-error.log'
 $themePath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
 $demoFiles = 'Pictures/2024/summer/IMG_2041.jpg','Documents/school/notes.docx'
 $tailLimit = 256KB
@@ -70,6 +77,16 @@ $W.Unfinished = 'The last backup did not finish'; $W.CheckAttention = 'The backu
 $W.StopSub = 'The next backup carries on where this one stopped'; $W.StepAll = 'Backup files'; $W.Soon = 'within the hour'
 $W.Cloud = 'Copying online files'; $W.Device = 'Copying local folders'; $W.Snapshot = 'Taking a snapshot'
 $W.Versions = 'Earlier copies are in versions.'; $W.FullHelp = 'Check the verification log.'
+$W.UpdateNow = 'Update now (version {0})'; $W.Updating = 'Updating to version {0}'; $W.UpdateTitle = 'A new version is ready'
+$W.UpdateText = 'Right-click the backup icon and choose "Update now". It takes a minute or two and your backups stay safe.'
+$W.UpdateWait = 'You can keep using the computer. The backup icon disappears for a moment and comes back by itself.'
+$W.UpdateBusy = 'A backup is running. You get a message when it is done, and then you can update.'
+$W.UpdateAgain = 'You can update now'; $W.UpdateDone = 'The backup app is updated'; $W.UpdateDoneText = 'You now have version {0}. Your backups go on as usual.'
+$W.UpdateFailed = 'The update did not work'
+$W.UpdateFolder = 'Windows does not let you change the folder of the backup app, so ask the person who installed it to do the update; your backups go on as usual.'
+$W.UpdateDownload = 'The new version could not be downloaded, so you keep the version you had and your backups go on as usual.'
+$W.UpdateCheck = 'The downloaded version did not pass the safety check, so it was not installed and your backups go on as usual.'
+$W.UpdateBroken = 'The new version could not be installed or did not work, so you keep the version you had and your backups go on as usual.'
 if (!$config.wsl) { $W.StepWindows = 'Windows files' }
 if ($dutch) {
   $W = @{
@@ -97,6 +114,16 @@ if ($dutch) {
     Unfinished = 'De laatste back-up is niet afgemaakt'; CheckAttention = 'De back-upcontrole heeft aandacht nodig'; UsageDate = 'Gemeten {0}'
     FullHelp = 'Vraag even hulp.'; FullTitle = 'Back-up-opslag bijna vol'; FullSub = 'Ongeveer {0}% vol'
     FullText = 'De opslag is ongeveer {0}% vol. Vraag even hulp.'
+    UpdateNow = 'Nu bijwerken (versie {0})'; Updating = 'Bezig met bijwerken naar versie {0}'; UpdateTitle = 'Er is een nieuwe versie'
+    UpdateText = 'Klik met de rechtermuisknop op het back-upicoontje en kies "Nu bijwerken". Het duurt een paar minuten en je back-ups blijven veilig.'
+    UpdateWait = 'Je kunt de computer gewoon blijven gebruiken. Het back-upicoontje verdwijnt even en komt vanzelf terug.'
+    UpdateBusy = 'Er wordt nu een back-up gemaakt. Je krijgt een bericht als die klaar is, en dan kun je bijwerken.'
+    UpdateAgain = 'Je kunt nu bijwerken'; UpdateDone = 'Het back-upprogramma is bijgewerkt'; UpdateDoneText = 'Je hebt nu versie {0}. Je back-ups gaan gewoon door.'
+    UpdateFailed = 'Het bijwerken is niet gelukt'
+    UpdateFolder = 'Je mag van Windows de map van het back-upprogramma niet veranderen, dus vraag degene die het heeft geïnstalleerd om het bij te werken; je back-ups gaan gewoon door.'
+    UpdateDownload = 'De nieuwe versie kon niet worden gedownload, dus je houdt de versie die je had en je back-ups gaan gewoon door.'
+    UpdateCheck = 'De gedownloade versie kwam niet door de veiligheidscontrole, dus die is niet geïnstalleerd en je back-ups gaan gewoon door.'
+    UpdateBroken = 'De nieuwe versie kon niet worden geïnstalleerd of werkte niet, dus je houdt de versie die je had en je back-ups gaan gewoon door.'
   }
 }
 $W.Retry = if ($dutch) { 'Opnieuw proberen' } else { 'Try again' }
@@ -109,6 +136,13 @@ $ArrowDown  = [char]0x25BE
 function Write-Err([string]$m) {
   if ($SelfTest -or ($Check -and $Demo)) { throw $m }
   try { Add-Content -Encoding UTF8 -LiteralPath $ErrFile -Value ('{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $m) } catch { Write-Warning "Tray log: $_" }
+}
+
+if ($FindUpdate -or $PrepareUpdate) {
+  try {
+    if ($FindUpdate) { Find-Update } else { Save-Update $PrepareUpdate; 'ready' }
+    exit 0
+  } catch { $updateStep; "$_"; exit 1 }
 }
 
 function Format-When($t) {
@@ -895,11 +929,229 @@ if ($SelfTest) {
     (Format-Failure @{result=@{device=5}}) -match 'Lokale mappen.*5' -and
       (Format-Usage $s) -eq 'Gebruikt 800 GB van 1 TB'
   }
+  # Runs a test on a copy of the app in a temporary folder, with its own key and a release that is made up on the spot.
+  function Use-TestApp([scriptblock]$test) {
+    $dir = New-PrivateFolder
+    $AppRoot = "$dir\app"
+    $appVersion = '1.0.0'
+    $updateKey = "$dir\key.xml"
+    $rsa = [Security.Cryptography.RSACryptoServiceProvider]::new(3072)
+    $rsa.PersistKeyInCsp = $false
+    $state = @{busy=$false; messages=[Collections.Generic.List[string]]::new()}
+    $update = @{phase=''; offer='1.0.1'; day=''; waiting=$false}
+    $files = [ordered]@{
+      'src/version.txt' = '1.0.1'
+      'src/backup.ps1' = 'param([switch]$Force,$AppRoot) [IO.File]::WriteAllText("$AppRoot\ran.txt","new $Force"); exit 7'
+      'src/tray.ps1' = 'param([switch]$SelfTest,$AppRoot,$ReadyEvent) if ($SelfTest) { "PASS new"; exit 0 }
+        [void][Threading.EventWaitHandle]::OpenExisting($ReadyEvent).Set(); Start-Sleep 60'
+    }
+    function Get-Download($url) {
+      if ($url -like '*.sig') { return ,$rsa.SignData($state.package,'SHA256') }
+      Add-Type -AssemblyName System.IO.Compression
+      $memory = [IO.MemoryStream]::new()
+      $zip = [IO.Compression.ZipArchive]::new($memory,'Create')
+      foreach ($name in $files.Keys) {
+        $writer = [IO.StreamWriter]::new($zip.CreateEntry($name).Open())
+        $writer.Write($files[$name])
+        $writer.Dispose()
+      }
+      $zip.Dispose()
+      $state.package = $memory.ToArray()
+      $sent = $state.package.Clone()
+      if ($state.change) { $sent[$sent.Length / 2] = $sent[$sent.Length / 2] -bxor 1 }
+      return ,$sent
+    }
+    function Get-Status { @{Busy=$state.busy} }
+    function Write-Err($message) { $state.error = $message }
+    function Show-RequestMessage($message) { $state.messages.Add($message) }
+    function Show-Balloon($title) { $state.messages.Add($title) }
+    function Send-Reminder {}
+    function Suspend-Tray { $state.messages.Add('suspend') }
+    function Resume-Tray { $state.messages.Add('resume') }
+    function Exit-Tray { $state.messages.Add('exit') }
+    function Start-UpdateJob($phase,$arguments) {
+      Save-Update ($arguments -split ' ')[1]
+      $update.phase = $phase
+      $update.job = @{Process=@{HasExited=$true; ExitCode=0}; Reply=[Threading.Tasks.Task]::FromResult([string]'ready')}
+    }
+    function Get-AppFiles { (Get-ChildItem -LiteralPath $AppRoot -File | Get-FileHash | ForEach-Object { "$($_.Path) $($_.Hash)" }) -join "`n" }
+    # The update stops at this step, every file of the app is unchanged and the app still starts the old version.
+    function Test-Refused($step,$reason,$new='1.0.1') {
+      $before = Get-AppFiles
+      try { Save-Update $new; return $false } catch { if ("$_" -notlike "*$reason*") { throw } }
+      $updateStep -eq $step -and (Get-AppFiles) -ceq $before -and !(& "$AppRoot\installed-version.ps1")
+    }
+    try {
+      [void][IO.Directory]::CreateDirectory($AppRoot)
+      Copy-Item -Path "$PSScriptRoot\*" -Include *.ps1 -Destination $AppRoot
+      [IO.File]::WriteAllText("$AppRoot\version.txt",$appVersion)
+      [IO.File]::WriteAllText("$AppRoot\config.local.json",'{}')
+      [IO.File]::WriteAllText($updateKey,$rsa.ToXmlString($false))
+      & $test
+    } finally { $rsa.Dispose(); [IO.Directory]::Delete($dir,$true) }
+  }
+  Test-Case 'update refuses a wrong signature, a changed zip and a missing key' {
+    Use-TestApp {
+      $state.change = $true
+      if (!(Test-Refused 'check' 'signature is wrong')) { return $false }
+      $state.change = $false
+      $other = [Security.Cryptography.RSACryptoServiceProvider]::new(3072)
+      [IO.File]::WriteAllText($updateKey,$other.ToXmlString($false))
+      $other.Dispose()
+      if (!(Test-Refused 'check' 'signature is wrong')) { return $false }
+      [IO.File]::WriteAllText($updateKey,'PLACEHOLDER')
+      Test-Refused 'check' 'No update key'
+    }
+  }
+  Test-Case 'update refuses older, equal and mislabelled versions' {
+    Use-TestApp {
+      foreach ($old in '0.9.0','1.0.0') {
+        $files['src/version.txt'] = $old
+        if (!(Test-Refused 'check' 'not newer' $old)) { return $false }
+      }
+      Test-Refused 'check' 'Expected version 1.0.1, found 1.0.0'
+    }
+  }
+  Test-Case 'update refuses path tricks in the zip' {
+    Use-TestApp {
+      foreach ($name in '../evil.txt','src/../../evil.txt','/evil.txt','//server/evil.txt','C:/evil.txt','src\evil.txt','src/a.txt:evil','src/evil.txt.','src/') {
+        $files[$name] = 'evil'
+        if (!(Test-Refused 'check' 'Unsafe path')) { return $false }
+        $files.Remove($name)
+      }
+      $true
+    }
+  }
+  Test-Case 'update waits for a running backup and is offered again' {
+    Use-TestApp {
+      function Start-UpdateJob { $state.messages.Add('started') }
+      $ReadyEvent = ''
+      $config = @{updates=@{check=$true}}
+      $update.day = (Get-Date).ToString('yyyy-MM-dd')
+      $state.busy = $true
+      Request-Update
+      Show-Update @{Busy=$true}
+      if (($state.messages -join '|') -cne $W.UpdateBusy) { return $false }
+      Show-Update @{Busy=$false}
+      Show-Update @{Busy=$false}
+      $state.busy = $false
+      Request-Update
+      ($state.messages -join '|') -ceq "$($W.UpdateBusy)|$($W.UpdateAgain)|started|$($W.Updating -f '1.0.1')"
+    }
+  }
+  Test-Case 'update stops when the new version fails its own self-test' {
+    Use-TestApp {
+      $files['src/tray.ps1'] = '"PASS one"; "FAIL two"; exit 1'
+      if (!(Test-Refused 'test' 'FAIL two')) { return $false }
+      Stop-Update $updateStep 'detail'
+      $state.messages[0] -ceq $W.UpdateBroken
+    }
+  }
+  Test-Case 'update that breaks off halfway never counts and can be repeated' {
+    Use-TestApp {
+      $write = ${function:Write-Flushed}
+      # The app starts the old version after every single file that is written.
+      function Write-Flushed($path,$bytes) {
+        if ($path -like "$AppRoot\*" -and $state.left-- -eq 0) { throw 'disk full' }
+        & $write $path $bytes
+        if (& "$AppRoot\installed-version.ps1") { throw 'Incomplete version in use' }
+        $state.written++
+      }
+      foreach ($count in 0..2) {
+        $state.left = $count
+        if (!(Test-Refused 'install' 'disk full')) { return $false }
+      }
+      $state.left = 99
+      Save-Update '1.0.1'
+      $state.written -eq 18 -and !(& "$AppRoot\installed-version.ps1") -and @([IO.Directory]::GetDirectories("$AppRoot\versions")).Count -eq 1
+    }
+  }
+  Test-Case 'update replaces a damaged leftover but never a confirmed version' {
+    Use-TestApp {
+      $script = "$AppRoot\versions\1.0.1\src\backup.ps1"
+      [void][IO.Directory]::CreateDirectory((Split-Path $script))
+      [IO.File]::WriteAllText($script,'damaged')
+      [IO.File]::WriteAllText("$AppRoot\versions\1.0.1\extra.ps1",'old')
+      Save-Update '1.0.1'
+      if ([IO.File]::ReadAllText($script) -cne $files['src/backup.ps1']) { return $false }
+      if ((Get-ChildItem -LiteralPath "$AppRoot\versions" -Recurse -File).Count -ne $files.Count) { return $false }
+      [IO.File]::Create("$AppRoot\versions\1.0.1\confirmed.txt").Dispose()
+      [IO.File]::WriteAllText($script,'in use')
+      Save-Update '1.0.1'
+      [IO.File]::ReadAllText($script) -ceq 'in use'
+    }
+  }
+  Test-Case 'volumeSnapshot switches updates off whatever updates.check says' {
+    Use-TestApp {
+      function Start-UpdateJob { throw 'Unexpected update check' }
+      function Send-Reminder { throw 'Unexpected offer' }
+      function Get-Download { throw 'Unexpected download' }
+      $ReadyEvent = ''
+      $config = @{volumeSnapshot=$true; updates=@{check=$true; repository='owner/name'}}
+      Show-Update @{Busy=$false}
+      Test-Refused 'install' 'volumeSnapshot'
+    }
+  }
+  Test-Case 'good update from start to finish' {
+    Use-TestApp {
+      $before = Get-AppFiles
+      [void][IO.Directory]::CreateDirectory("$AppRoot\versions\0.9.0")
+      Request-Update
+      Step-Update
+      $new = $update.job.Process
+      try {
+        for ($i = 0; $i -lt 300 -and !$update.ready.WaitOne(100); $i++) {}
+        if (& "$AppRoot\installed-version.ps1") { throw 'Counted before the new tray confirmed' }
+        Step-Update
+      } finally { $new.Kill(); $new.WaitForExit() }
+      if ((& "$AppRoot\installed-version.ps1") -ne "$AppRoot\versions\1.0.1\src") { return $false }
+      if ((Get-AppFiles) -cne $before) { return $false }
+      # The scheduled task still starts the old path. That runs the new version, with its settings and exit code.
+      $backup = (Start-Hidden "`"$AppRoot\backup.ps1`" -Force").Process
+      $backup.WaitForExit()
+      if ($backup.ExitCode -ne 7 -or [IO.File]::ReadAllText("$AppRoot\ran.txt") -cne 'new True') { return $false }
+      if ([IO.Directory]::Exists("$AppRoot\versions\0.9.0")) { return $false }
+      [IO.File]::WriteAllText("$AppRoot\version.txt",'1.0.2') # newer files copied by hand
+      !(& "$AppRoot\installed-version.ps1") -and ($state.messages -join '|') -ceq "$($W.Updating -f '1.0.1')|suspend|exit"
+    }
+  }
+  Test-Case 'old tray comes back when the new one does not start' {
+    Use-TestApp {
+      $files['src/tray.ps1'] = 'param([switch]$SelfTest,$AppRoot,$ReadyEvent) "PASS new"; if (!$SelfTest) { exit 3 }'
+      Request-Update
+      Step-Update
+      $update.job.Process.WaitForExit()
+      Step-Update
+      !$update.phase -and !(& "$AppRoot\installed-version.ps1") -and
+        ($state.messages -join '|') -ceq "$($W.Updating -f '1.0.1')|suspend|resume|$($W.UpdateBroken)"
+    }
+  }
+  Test-Case 'update check runs once a day, can be off and stays silent without internet' {
+    Use-TestApp {
+      function Get-Date { [datetime]$state.now }
+      function Start-UpdateJob($phase) { $state.checks++; $update.phase = $phase; $update.job = $job }
+      $ReadyEvent = ''
+      $job = @{Process=@{HasExited=$true; ExitCode=1}; Reply=[Threading.Tasks.Task]::FromResult([string]'offline')}
+      $config = @{updates=@{check=$false}}
+      $state.checks = 0
+      $state.now = '2026-12-18T10:00:00'
+      Show-Update @{}
+      if ($state.checks) { return $false }
+      $config.updates.check = $true
+      foreach ($i in 1..3) { Show-Update @{}; Step-Update }
+      $update.day = ''; $update.offer = $null # a restart
+      Show-Update @{}; Step-Update
+      if ($state.checks -ne 1 -or $update.offer -ne '1.0.1' -or $state.messages.Count) { return $false }
+      $state.now = '2026-12-19T10:00:00'
+      Show-Update @{}
+      $state.checks -eq 2
+    }
+  }
   Test-Case 'headless status refresh leaves the error log empty' {
     $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
     [void][IO.Directory]::CreateDirectory($dir)
     try {
-      Copy-Item -LiteralPath $PSCommandPath,"$PSScriptRoot\backup-common.ps1" -Destination $dir
+      Copy-Item -Path "$PSScriptRoot\*" -Include *.ps1,version.txt,update-key.xml -Destination $dir
       Copy-Item -LiteralPath $configPath -Destination "$dir\config.local.json"
       [void][IO.Directory]::CreateDirectory("$dir\logs")
       Copy-Item -LiteralPath "$LogDir\status.json" -Destination "$dir\logs"
@@ -1261,6 +1513,8 @@ $tray = New-Object System.Windows.Forms.NotifyIcon
 $tray.Icon = $Icons.none
 $tray.Text = $W.Unknown
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
+$miUpdate = $menu.Items.Add('')
+$miUpdate.Visible = $false
 $miNow = $menu.Items.Add($W.Now)
 $miQuit = $menu.Items.Add($W.Quit)
 $tray.ContextMenuStrip = $menu
@@ -1268,6 +1522,9 @@ $tray.Visible = $true
 
 function Update-Tray($s) {
   Set-ControlValue $miNow Enabled (!$s.Busy -and $s.State -ne 'running')
+  Set-ControlValue $miUpdate Text ($(if ($update.phase -in 'prepare','start') { $W.Updating } else { $W.UpdateNow }) -f $update.offer)
+  Set-ControlValue $miUpdate Enabled (!$update.phase)
+  $miUpdate.Visible = [bool]$update.offer
   switch ($s.State) {
     'cleanup' { $t = $W.Cleanup }
     'starting' { $t = $W.Starting }
@@ -1295,8 +1552,8 @@ function Complete-Request {
   Update-Tray $script:status
   if ($form.Visible) { Update-Form $script:status }
 }
-function Show-RequestMessage([string]$message) {
-  [void][System.Windows.Forms.MessageBox]::Show($message, $W.Attention, 'OK', 'Information')
+function Show-RequestMessage([string]$message,[string]$title=$W.Attention) {
+  [void][System.Windows.Forms.MessageBox]::Show($message, $title, 'OK', 'Information')
 }
 function Stop-Backup {
   if ($Demo -or $script:requestPending) { return }
@@ -1336,7 +1593,15 @@ function Start-Backup {
 
 $btn.Add_Click({ if ($script:status.State -eq 'running') { Stop-Backup } else { Start-Backup } })
 $miNow.Add_Click({ Start-Backup })
-$miQuit.Add_Click({ $tray.Visible = $false; $tray.Dispose(); [System.Windows.Forms.Application]::Exit() })
+$miUpdate.Add_Click({ try { Request-Update } catch { Write-Err "Update: $_" } })
+function Exit-Tray { $tray.Visible = $false; $tray.Dispose(); [System.Windows.Forms.Application]::Exit() }
+function Suspend-Tray { $form.Hide(); $tray.Visible = $false; $script:mutex.ReleaseMutex() }
+function Resume-Tray {
+  try { [void]$script:mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] {} # The new tray was stopped; this one owns it now.
+  $tray.Visible = $true
+}
+function Show-Balloon($title,$message) { if ($tray.Visible) { $tray.ShowBalloonTip(10000,$title,$message,'Info') } }
+$miQuit.Add_Click({ Exit-Tray })
 $script:hiddenAt = [datetime]::MinValue
 $form.Add_FormClosing({
   param($sender,$eventArgs)
@@ -1347,15 +1612,19 @@ $tray.Add_MouseClick({ param($sender, $e)
   if ($e.Button -eq 'Left') { if ($form.Visible) { $form.Hide() } else { Show-Form } } })
 $tray.Add_BalloonTipClicked({ Show-Form })
 
+# The app folder may be closed to this account. The icon works without its notes.
+function Save-Note($line) {
+  try { Add-Content -LiteralPath $NoteFile -Encoding UTF8 -Value $line } catch { Write-Err "Notes: $_" }
+}
 if (!$Demo -and !$script:firstSeen) {
   $script:firstSeen = Get-Date
-  Add-Content -LiteralPath $NoteFile -Encoding UTF8 -Value "first $($script:firstSeen.ToString('o'))"
+  Save-Note "first $($script:firstSeen.ToString('o'))"
 }
 function Send-Reminder($id,$title,$message) {
   if ($Demo -or $script:notes.ContainsKey($id)) { return }
-  $tray.ShowBalloonTip(10000,$title,$message,'Info')
+  Show-Balloon $title $message
   $script:notes[$id]=$true
-  Add-Content -LiteralPath $NoteFile -Encoding UTF8 -Value $id
+  Save-Note $id
 }
 $script:tick = 0
 $script:frame = 0
@@ -1364,12 +1633,15 @@ $timer.Interval = 150
 $timer.Add_Tick({
   try {
     if ($script:requestPending) { return }
+    Step-Update
+    if ($update.phase -eq 'start') { return }
     $script:tick++
     if ($script:tick % 13 -eq 1 -or -not $script:status) {
       if ($Demo) { $script:status = Get-DemoStatus } else { $script:status = Get-Status }
       $s = $script:status
       Update-Tray $s
       Notify $s
+      if (!$Demo) { Show-Update $s }
       if ($form.Visible) { Update-Form $s }
     }
     if ($script:status.State -eq 'running') {

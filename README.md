@@ -109,6 +109,7 @@ the repository can use environment variables such as `%USERPROFILE%`.
 | `boxBytes` | Positive decimal capacity in bytes or `"unknown"`. Use unknown for shared storage or a restricted account. |
 | `schedule.dailyHours` | Local hours from 0 to 23. Later attempts skip after the day's first success. |
 | `schedule.intervalHours` | Use instead of daily hours. Wait this many hours from the start of the last successful run. Failures retry at the next eligible trigger. |
+| `updates` | `repository` is the GitHub `owner/name` that releases come from. Set `check` to false, or leave `updates` out, to switch update checks off. |
 | `notifications` | `overdueDays` sets the age warning. `reminders` enables one overdue notification per day. `storagePercent` sets the tray warning for a known capacity. |
 
 Only a sharing violation skips a busy run. Other lock errors fail the task
@@ -178,6 +179,81 @@ compares current online files against their copies under the backup lock.
 It ignores destination-only files. A failed check fails the run and retries
 on the next attempt. Confirmed differences take priority over read errors.
 See the run’s `.differences` and `.missing` files in `logs`.
+
+## Updates
+
+When you sign in, and at most once a day, the tray asks GitHub for the newest
+release, without a login. GitHub sees the internet address of your PC when it
+checks. If there is a new version, you get a single message and the
+menu of the icon shows **Update now** until you have it. Nothing is installed
+without that click. Without internet the tray tries again the next day.
+
+After the click the app downloads the release and checks that it is newer and
+signed with the key belonging to the installed version (`src/update-key.xml`,
+updates stay off while that file is a placeholder). The new version must then
+pass its own self-test and show a working icon before it counts. Otherwise the
+old version stays and a message says why. This takes a minute or two.
+
+Program files in use are never overwritten. Each update is placed complete in
+`src\versions\<version>`, and only a finished one gets the file
+`confirmed.txt`. The scripts in `src` start the newest confirmed version, so
+your scheduled tasks stay as they are and a backup always runs on one whole
+version. Settings, passwords, logs, tasks and the data directory are not
+touched. The previous version is kept.
+
+To go back, wait until no backup runs, close the icon, delete the newest
+folder in `src\versions` and start the tray again. Newer files that you copy
+into `src` by hand also take over by themselves.
+
+**With `volumeSnapshot` on, the app does not update itself.** It then skips
+the check, offers nothing and refuses to install, whatever `updates.check`
+says. That setting runs the backup with administrator rights, while an app
+that updates itself needs a folder your own account can change. Any program
+running under your account could change the scripts there and get administrator
+rights at the next backup. So let only administrators change the project
+folder, including `src\versions`, and copy new versions into `src` as
+administrator. The same risk applies to `restic.exe` and the settings, which
+that backup also uses.
+
+If the app folder is closed to you, the tray says so and never asks for
+administrator rights.
+
+### Make a release
+
+For maintainers, on Linux with Python, git and openssl, in the public checkout.
+Keep the private key outside the repository, with a backup: without it,
+installed apps accept no further updates. Give it a passphrase. openssl asks
+for that in the terminal, once per release.
+
+1. Once: create an RSA key of at least 3072 bits and put the output of
+   `tools/release.py --public-key <key.pem>` in `src/update-key.xml`.
+2. Raise `src/version.txt`, describe the change at the top of `CHANGELOG.md`,
+   run the self-test on Windows and commit.
+3. Run `git fetch --tags`, then `tools/release.py <key.pem> <output folder>`.
+   It stops if a release tag on GitHub is missing here, builds the zip and
+   signature, checks them with the key of the last release and prints the
+   `gh release create` command. Push, then run that.
+
+An update never replaces the files directly in `src`, including the starter
+scripts `installed-version.ps1` and the first lines of `backup.ps1` and
+`tray.ps1`. To fix a fault in those, ask people to copy the new files into
+`src` by hand.
+
+### If the private key is stolen
+
+1. Secure the GitHub account first: change the password, end other sessions
+   and remove access tokens. The key alone does not reach installed apps, a
+   thief also has to publish a release.
+2. Create a new key and put its public half in `src/update-key.xml`. Publish
+   the next version signed with the **old** key, adding `--new-key` to
+   `tools/release.py`. Apps that install it accept only the new key from then
+   on. Sign later releases with the new key.
+3. Tell everyone who has not updated yet. Their app still trusts the stolen
+   key, and refuses releases signed with the new one. They must copy the new
+   version by hand.
+
+Going back to an older version also brings back its key. After a theft, do not
+go back to a version from before the new key.
 
 ## One-time migration
 
