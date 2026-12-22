@@ -87,8 +87,11 @@ and does not run a backup or verify access to storage.
    [volumeSnapshot](#snapshot-options) first. Protect the script and
    configuration directory from edits by other users.
 5. Start `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -STA -File .\src\tray.ps1`. For automatic
-   startup create a logon task with the full script path, running only when
-   the user is logged on. Select **Back up now**, inspect the result in
+   startup create a logon task, running only when the user is logged on, that
+   starts `conhost.exe` with `--headless powershell.exe -NoProfile
+   -ExecutionPolicy RemoteSigned -STA -File "<full path to tray.ps1>"`.
+   Without `conhost.exe --headless` a window stays open, and closing it stops
+   the tray. Select **Back up now**, inspect the result in
    `dataDirectory\logs` and try a restore. Use `-Demo` to preview the tray or
    `-Check` to print status. Restart the tray after editing the config.
 
