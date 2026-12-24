@@ -32,7 +32,7 @@ jobs:
           Expand-Verified https://github.com/compoodment/backup-tray/releases/download/v1.1.0/backup-tray-1.1.0.zip a1f28a076a4701561928247449729fd73ebaeb6f54b12e6174398110b02f878c previous
       - name: End-to-end tests
         run: |
-          powershell.exe -NoProfile -File .\tests\e2e.ps1 | Tee-Object "$env:RUNNER_TEMP\e2e.log"
+          powershell.exe -NoProfile -File .\tests\run-standard.ps1 -IKnowThisIsATestPc
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()

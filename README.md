@@ -44,12 +44,18 @@ and does not run a backup or verify access to storage.
 On every push and pull request, [Windows backup tests](.github/workflows/test.yml)
 runs the tray self-test and then real restic and rclone on a disposable Windows
 runner. Each case uses made-up files in a fresh temporary folder. WebDAV listens
-only on 127.0.0.1. The tests create temporary scheduled tasks and use a
-process-specific view of Documents. A failed run keeps the test log for seven days.
+only on 127.0.0.1. The elevated launcher creates a temporary standard
+user, stages read-only tools and registers two limited scheduled tasks for that
+user. The suite runs in the new profile and temporarily redirects its Documents
+folder. A failed run keeps the test log for seven days.
 
-For a disposable Windows test PC, set `RUNNER_TEMP` to an empty local folder,
-run the workflow's verified download step, then run
-`powershell.exe -NoProfile -File .\tests\e2e.ps1 -IKnowThisIsATestPc`.
+Use only a disposable Windows VM with the default profile location. From the
+checkout root in elevated Windows PowerShell, set `RUNNER_TEMP` to an empty
+local folder, run the workflow's verified download step, then run
+`powershell.exe -NoProfile -File .\tests\run-standard.ps1 -IKnowThisIsATestPc`.
+The launcher removes the tasks and account. Discard the VM afterwards to
+remove the profile, staged files and any remaining test data.
+
 When preparing a new release, pin the previous published zip and its SHA-256
 in the workflow for the update and rollback test.
 

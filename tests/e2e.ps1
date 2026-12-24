@@ -1,11 +1,20 @@
-param([switch]$IKnowThisIsATestPc)
+param([switch]$IKnowThisIsATestPc,[Parameter(Mandatory)][guid]$Id)
 $ErrorActionPreference = 'Stop'
-if ($env:CI -ne 'true' -and !$IKnowThisIsATestPc) { throw 'Use only on a disposable test PC' }
-$tools = $env:RUNNER_TEMP
-if (!$tools) { throw 'Set RUNNER_TEMP to the prepared tools directory' }
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  throw "Refusing elevated account $($identity.Name)"
+}
+$user = 'backup' + $Id.ToString('N').Substring(0,10)
+if (!$IKnowThisIsATestPc -or $identity.Name -ne "$env:COMPUTERNAME\$user" -or
+    $HOME -ne "$env:SystemDrive\Users\$user" -or $env:USERPROFILE -ne $HOME) {
+  throw "Expected disposable profile for $user, got $($identity.Name) in $HOME"
+}
 $tree = (Resolve-Path "$PSScriptRoot\..").Path
-$base = [IO.Path]::GetTempPath()
-if ($base -notmatch '^[A-Za-z]:\\' -or $base -match '[%\r\n]') { throw 'Use local temporary storage' }
+$packages = "$tree\Microsoft\WinGet\Packages"
+$rc = "$packages\rclone.exe"
+$base = "$env:SystemDrive\backup-$Id"
+$env:TEMP = $env:TMP = $base
+$tasks = @("Hourly-$Id","Manual-$Id")
 $failed = 0
 $originalPath = $env:PATH
 foreach ($key in [Environment]::GetEnvironmentVariables().Keys) {
@@ -29,11 +38,11 @@ function Stop-Child($child) {
 function Start-Storage {
   $server.process = Start-Process $rc -ArgumentList "serve webdav `"$store`" --addr 127.0.0.1:$port --dir-cache-time 0s --log-level INFO --log-file `"$root\dav.log`"" -PassThru -NoNewWindow
   for ($i=0; $i -lt 100; $i++) {
-    Require (!$server.process.HasExited) 'WebDAV exited'
+    if ($server.process.HasExited) { throw "WebDAV exited with code $($server.process.ExitCode)" }
     if ([IO.File]::Exists("$root\dav.log") -and (Select-String -LiteralPath "$root\dav.log" -Pattern 'Server started' -Quiet)) { return }
     Start-Sleep -Milliseconds 100
   }
-  throw 'WebDAV did not start'
+  throw "No server start in $root\dav.log after 10s on port $port"
 }
 function Uploads {
   foreach ($line in (Get-Content -LiteralPath "$root\dav.log")) {
@@ -42,23 +51,23 @@ function Uploads {
 }
 function Save-Config {
   $path = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($cfg.dataDirectory))
-  Require ($path -eq "$root\data" -and !((Get-Item -LiteralPath $path).Attributes -band 'ReparsePoint')) 'Unsafe data folder'
+  Require ($path -eq "$root\data" -and !((Get-Item -LiteralPath $path).Attributes -band 'ReparsePoint')) "Unsafe data folder [$path]"
   Put "$root\config.local.json" ($cfg | ConvertTo-Json -Depth 6)
 }
 function Backup($expected='ok',$during) {
   Save-Config
   $before = if (Test-Path $status) { (Read-Json $status).run_id }
   while ((Get-Date -Format yyyy-MM-dd_HHmmss) -eq $before) { Start-Sleep -Milliseconds 100 }
-  $line = "-NoProfile -File `"$PSScriptRoot\profile.ps1`" `"$root`""
-  if ($cfg.sources -contains 'Documents') { $line += ' -Redirect' }
+  # Only the literal profile folders are synthetic. Known folders use the real HKCU.
   $env:BACKUP_TEST_ROOT = $root
-  $child = Start-Process "$PSHOME\powershell.exe" $line -PassThru -NoNewWindow -RedirectStandardError "$root\error.log"
+  $line = '-NoProfile -Command "$env:LOCALAPPDATA = $PWD.Path; Set-Variable HOME ($env:BACKUP_TEST_ROOT + ''\profile'') -Force; & .\src\backup.ps1 -Force -AppRoot $env:BACKUP_TEST_ROOT; exit $LASTEXITCODE"'
+  $child = Start-Process "$PSHOME\powershell.exe" $line -WorkingDirectory $tree -PassThru -NoNewWindow -RedirectStandardError "$root\error.log"
   $null = $child.Handle
   try { if ($during) { & $during } } finally { $child.WaitForExit() }
-  if (!(Test-Path $status)) { throw (Get-Content "$root\error.log" -Raw) }
+  if (!(Test-Path $status)) { throw "No status, exit $($child.ExitCode). $(Get-Content "$root\error.log" -Raw)" }
   $run = Read-Json $status
   Require ($before -ne $run.run_id -and $run.state -eq $expected -and ($child.ExitCode -eq 0) -eq ($expected -eq 'ok')) `
-    "Expected $expected, got $($run.state) in $($run.phase), exit $($child.ExitCode). $(Get-Content "$root\error.log" -Raw)"
+    "Expected fresh $expected after [$before], got [$($run.run_id)] $($run.state), reason [$($run.result.reason)], skipped [$($run.skipped.path)] in $($run.phase), exit $($child.ExitCode). $(Get-Content "$root\error.log" -Raw)"
   $run
 }
 function Wait-Phase($phase) {
@@ -69,38 +78,34 @@ function Wait-Phase($phase) {
     }
     Start-Sleep -Milliseconds 5
   }
-  throw "Missed phase $phase"
+  throw "Missed phase $phase, last [$($record.phase)], exit $($child.ExitCode)"
 }
-function Scenario($label,$test,[switch]$Snapshot,[switch]$EmptyPassword) {
+function Scenario($label,$test,[switch]$Snapshot,[switch]$EmptyPassword,[switch]$WithTasks) {
   $root = Join-Path $base "backup-$([guid]::NewGuid())"
   $env:PATH = $originalPath
   $passed = $false
   $server = @{}
-  $tasks = [Collections.Generic.List[string]]::new()
+  if ($WithTasks) { $root = "$base\tasks" }
+  if (Test-Path -LiteralPath $root) { throw "Scratch folder already exists: $root" }
   try {
     $data = "$root\data"
     $status = "$data\logs\status.json"
     $online = "$root\source"
     $store = "$root\store"
     $local = "$root\profile\Work"
-    $env:LOCALAPPDATA = "$root\app"
-    $packages = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages"
     $env:RESTIC_CACHE_DIR = "$root\cache"
     $env:RCLONE_CONFIG = "$root\rclone.conf"
     $env:RCLONE_CACHE_DIR = "$root\cache"
-    foreach ($dir in $packages,$local,$online,$data,$store) { [void][IO.Directory]::CreateDirectory($dir) }
-    $rc = "$packages\rclone.exe"
-    $restic = "$data\restic.exe"
-    Copy-Item "$tools\rclone\rclone-v1.70.3-windows-amd64\rclone.exe" $rc
-    Copy-Item "$tools\restic\restic_0.18.0_windows_amd64.exe" $restic
-    Copy-Item $restic $packages
+    foreach ($dir in $local,$online,$data,$store) { [void][IO.Directory]::CreateDirectory($dir) }
+    $restic = "$packages\restic.exe"
+    # Snapshot-only installations require their own restic beside the data.
+    if ($Snapshot) { Copy-Item $restic $data }
     Put "$local\one" 'first'
     Put "$local\two" 'second'
     Put "$online\stable" 'original'
-    $id = [guid]::NewGuid()
     $cfg = @{
       dataDirectory=$data; language='en'; repository="$store\repo"; snapshotHost='test'; boxBytes='unknown'
-      schedule=@{tasks=@("Hourly-$id","Manual-$id"); intervalHours=8}
+      schedule=@{tasks=$tasks; intervalHours=8}
       notifications=@{reminders=$false; storagePercent=80; overdueDays=2}
       sources=@($local); noPassword=[bool]$EmptyPassword
     }
@@ -124,7 +129,7 @@ function Scenario($label,$test,[switch]$Snapshot,[switch]$EmptyPassword) {
       $options += '--password-file',"$data\password.txt"
     }
     & $restic @options init | Out-Null
-    Require ($LASTEXITCODE -eq 0) 'restic init failed'
+    Require ($LASTEXITCODE -eq 0) "restic init exited $LASTEXITCODE"
     & $test
     $passed = $true
   } catch {
@@ -133,7 +138,13 @@ function Scenario($label,$test,[switch]$Snapshot,[switch]$EmptyPassword) {
   } finally {
     try {
       Stop-Child $server.process
-      foreach ($name in $tasks) { Unregister-ScheduledTask -TaskName $name -Confirm:$false }
+      # Only the synthetic restore can contain copied ACLs or read-only files.
+      $restore = "$root\restore"
+      if ([IO.Directory]::Exists($restore)) {
+        icacls.exe $restore /reset /T /L | Out-Null
+        if ($LASTEXITCODE) { throw "ACL reset failed for $restore ($LASTEXITCODE)" }
+        Get-ChildItem -LiteralPath $restore -Force -File -Recurse | ForEach-Object { $_.IsReadOnly = $false }
+      }
       if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root,$true) }
     } catch { $passed = $false; $script:failed++; Write-Output "FAIL $label cleanup - $_" }
     if ($passed) { Write-Output "PASS $label" }
@@ -141,7 +152,9 @@ function Scenario($label,$test,[switch]$Snapshot,[switch]$EmptyPassword) {
 }
 
 function Same($left,$right) {
-  Require ((Get-FileHash -LiteralPath $left).Hash -eq (Get-FileHash -LiteralPath $right).Hash) "Content differs at $right"
+  $expectedHash = (Get-FileHash -LiteralPath $left).Hash
+  $actualHash = (Get-FileHash -LiteralPath $right).Hash
+  Require ($expectedHash -eq $actualHash) "Expected $expectedHash from $left, got $actualHash at $right"
 }
 Scenario 'copy twice and restore' {
   $null = Backup
@@ -150,12 +163,24 @@ Scenario 'copy twice and restore' {
   $count = @(Uploads).Count
   Require ($count -eq 3) "Expected three payload uploads, saw $count"
   $null = Backup
-  Require (@(Uploads).Count -eq $count) 'Uploaded unchanged files'
+  Require (@(Uploads).Count -eq $count) "Expected $count uploads, got [$(Uploads)]"
   & $restic @options restore latest --target "$root\restore" | Out-Null
-  Require ($LASTEXITCODE -eq 0) 'Restore failed'
-  $files = @(Get-ChildItem "$root\restore" -File -Recurse)
-  Require ($files.Count -eq 2) 'Expected two restored files'
-  foreach ($file in $files) { Same "$local\$($file.Name)" $file.FullName }
+  Require ($LASTEXITCODE -eq 0) "Restore exited $LASTEXITCODE"
+  $restore = "$root\restore"
+  $prefix = $local.Replace(':','')
+  $expected = @()
+  $parent = $prefix
+  while ($parent) {
+    $expected += "$parent\"
+    $parent = [IO.Path]::GetDirectoryName($parent)
+  }
+  $expected += "$prefix\one","$prefix\two"
+  $actual = @(Get-ChildItem -LiteralPath $restore -Force -Recurse | ForEach-Object {
+    $relative = $_.FullName.Substring($restore.Length + 1)
+    if ($_.PSIsContainer) { "$relative\" } else { $relative }
+  })
+  Require (!(Compare-Object $expected $actual -CaseSensitive)) "Expected [$expected], restored [$actual]"
+  foreach ($file in 'one','two') { Same "$local\$file" "$restore\$prefix\$file" }
 }
 function Adopt {
   $cfg.copy.adoptExisting = $true
@@ -180,23 +205,37 @@ Scenario 'take over only changed files' {
 Scenario 'interrupted takeover and recovery' {
   Adopt
   $env:RCLONE_BWLIMIT = '512k'
+  # The app sets retry counts explicitly. Bound the entire copy instead.
+  $env:RCLONE_MAX_DURATION = '30s'
   [IO.File]::WriteAllBytes("$online\large",[byte[]]::new(2MB))
   [IO.File]::WriteAllBytes("$online\other",[byte[]]::new(2MB))
   try {
     $run = Backup failed {
       Wait-Phase cloud1
       while (!$child.HasExited -and !@(Uploads).Count) { Start-Sleep -Milliseconds 10 }
-      Require (!$child.HasExited) 'Missed transfer'
+      if ($child.HasExited) { throw "Missed transfer, exit $($child.ExitCode), uploads [$(Uploads)]" }
       Stop-Child $server.process
     }
-    Require ($run.phase -eq 'cloud1') 'Storage loss did not interrupt the online copy'
-  } finally { $env:RCLONE_BWLIMIT = $null }
+    Require ($run.phase -eq 'cloud1') "Expected failure in cloud1, got $($run.phase)"
+  } finally { $env:RCLONE_BWLIMIT = $env:RCLONE_MAX_DURATION = $null }
   Move-Item "$root\dav.log" "$root\first.log"
   Start-Storage
   $null = Backup
-  Require (!(Select-String -Path "$root\first.log","$root\dav.log" -Pattern '/(online/stable|device/.+): PUT from ')) 'Reuploaded trusted files'
+  $unexpected = Select-String -Path "$root\first.log","$root\dav.log" -Pattern '/(online/stable|device/.+): PUT from '
+  Require (!$unexpected) "Reuploaded trusted files [$($unexpected.Line)]"
   foreach ($file in (Get-ChildItem $online -File)) { Same $file.FullName "$store\online\$($file.Name)" }
   foreach ($file in 'one','two') { Same "$local\$file" "$store\device\Work\$file" }
+}
+Add-Type -Namespace Test -Name Shell -MemberDefinition @'
+[DllImport("shell32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+public static extern int SHSetKnownFolderPath(ref Guid id, uint flags, IntPtr token, string path);
+'@
+function Set-Documents([string]$path) {
+  $folder = [guid]'FDD39AD0-238F-46AF-ADB4-6C85480369C7'
+  $hr = [Test.Shell]::SHSetKnownFolderPath([ref]$folder,0,[IntPtr]::Zero,$path)
+  if ($hr) { throw "Cannot set Documents to $path (HRESULT $hr)" }
+  $actual = & "$PSHOME\powershell.exe" -NoProfile -Command "[Environment]::GetFolderPath('MyDocuments','DoNotVerify')"
+  Require ($LASTEXITCODE -eq 0 -and $actual -eq $path) "Expected Documents at $path, got [$actual], exit $LASTEXITCODE"
 }
 foreach ($follow in $true,$false) {
   Scenario "redirected Documents, follow=$follow" {
@@ -206,14 +245,19 @@ foreach ($follow in $true,$false) {
     [void][IO.Directory]::CreateDirectory("$root\moved")
     Put "$root\profile\Documents\own" 'original'
     Put "$root\moved\away" 'redirected'
-    $null = Backup
+    $previous = [Environment]::GetFolderPath('MyDocuments','Create')
+    Require (![string]::IsNullOrEmpty($previous)) "Original Documents path was [$previous]"
+    try {
+      Set-Documents "$root\moved"
+      $null = Backup
+    } finally { Set-Documents $previous }
     $dest = "$store\device\Documents"
     if ($follow) {
       Same "$root\moved\away" "$dest\away"
       Same "$root\profile\Documents\own" "$dest-original\own"
     } else {
       Same "$root\profile\Documents\own" "$dest\own"
-      Require (!(Test-Path "$dest\away") -and !(Test-Path "$dest-original")) 'Followed moved folder'
+      Require (!(Test-Path "$dest\away") -and !(Test-Path "$dest-original")) "Unexpected destination entries [$(Get-ChildItem "$store\device" -Force -Recurse)]"
     }
   }
 }
@@ -224,11 +268,12 @@ Scenario 'late edit and creation' {
     Put "$online\late" 'created'
   }
   $check = Read-Json "$data\logs\check.json"
-  Require ($check.result -eq 'OK' -and $check.lateFiles -eq 2) 'Expected two late files'
+  Require ($check.result -eq 'OK' -and $check.lateFiles -eq 2) "Expected OK and two late files, got $($check.result) and [$($check.lateFiles)]"
 }
 Scenario 'damaged storage' {
   $run = Backup failed { Wait-Phase verify; Put "$store\online\stable" 'damaged!' }
-  Require ($run.result.reason -eq 'differences' -and (Read-Json "$data\logs\check.json").result -eq 'DIFFERENCES') 'Damage not reported'
+  $check = Read-Json "$data\logs\check.json"
+  Require ($run.result.reason -eq 'differences' -and $check.result -eq 'DIFFERENCES') "Damage: reason [$($run.result.reason)], check [$($check.result)]"
 }
 foreach ($snapshot in $false,$true) {
   Scenario "exclusive lock, snapshot only=$snapshot" {
@@ -238,7 +283,7 @@ foreach ($snapshot in $false,$true) {
         if (!$snapshot) { Wait-Phase snapshot } else { Wait-Phase windows }
         $lock.file = [IO.File]::Open("$local\two",'Open','Read','None')
       }
-      Require ($run.skipped.Count -eq 1 -and $run.skipped[0].path -match '[/\\]two$') 'Expected only two to be skipped'
+      Require ($run.skipped.Count -eq 1 -and $run.skipped[0].path -match '[/\\]two$') "Expected only file two, skipped [$($run.skipped.path)], restic [$($run.result.restic)], Windows [$($run.result.windows)]"
     } finally { if ($lock.file) { $lock.file.Dispose() } }
   } -Snapshot:$snapshot
 }
@@ -251,33 +296,19 @@ Scenario 'access denied' {
   try {
     Set-Acl $path $acl
     $run = Backup failed
-    Require ($run.result.windows -eq 3 -and (Select-String -Path $run.log -Pattern 'access is denied|permission denied')) 'Expected access failure'
+    $denied = Select-String -Path $run.log -Pattern 'access is denied|permission denied' -Quiet
+    Require ($run.result.windows -eq 3 -and $denied) "Expected access failure, Windows [$($run.result.windows)], denial logged [$denied]"
   } finally { Set-Acl $path $original }
 } -Snapshot
 Scenario 'empty password and conflicting file' {
   $null = Backup
   Put "$data\password.txt" 'unused'
-  Require ((Backup failed).result.reason -eq 'passwordFile') 'Missing password file refusal'
+  $reason = (Backup failed).result.reason
+  Require ($reason -eq 'passwordFile') "Expected passwordFile, got [$reason]"
 } -Snapshot -EmptyPassword
 
-function Register-BackupTasks($folder) {
-  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-  $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType S4U -RunLevel Limited
-  foreach ($name in $cfg.schedule.tasks) {
-    $params = @{TaskName=$name; Principal=$principal}
-    $line = "-NoProfile -File `"$folder\backup.ps1`""
-    if ($name -eq $cfg.schedule.tasks[0]) {
-      $first = (Get-Date).Date.AddDays(1)
-      $params.Trigger = New-ScheduledTaskTrigger -Once -At $first -RepetitionInterval (New-TimeSpan -Hours 1)
-    } else { $line += ' -Force' }
-    $params.Action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $line
-    Register-ScheduledTask @params | Out-Null
-    $tasks.Add($name)
-  }
-}
 Scenario 'normal rights scheduled and on demand' {
   Copy-Item "$tree\src\*.ps1","$tree\src\version.txt" $root
-  Register-BackupTasks $root
   $last = ''
   foreach ($name in $tasks) {
     Start-ScheduledTask -TaskName $name
@@ -290,25 +321,22 @@ Scenario 'normal rights scheduled and on demand' {
     } until ($state -eq 'Ready' -and $info.LastRunTime.Year -gt 2000)
     Require ($info.LastTaskResult -eq 0) "Task returned $($info.LastTaskResult)"
     $run = Read-Json $status
-    Require ($run.state -eq 'ok' -and $run.run_id -ne $last) 'No fresh success'
+    Require ($run.state -eq 'ok' -and $run.run_id -ne $last) "Task $name returned $($run.state), run [$($run.run_id)], previous [$last]"
     $last = $run.run_id
     Start-Sleep -Seconds 1
   }
-} -Snapshot -EmptyPassword
+} -Snapshot -EmptyPassword -WithTasks
 
 Scenario 'signed update and rollback' {
-  $AppRoot = "$root\old"
-  Copy-Item "$tools\previous\src" $AppRoot -Recurse
-  Copy-Item "$root\config.local.json" $AppRoot
-  Register-BackupTasks $AppRoot
+  $AppRoot = $root
+  Copy-Item "$tree\previous\src\*" $AppRoot -Recurse
   $config = $cfg
   . "$AppRoot\update.ps1"
   $new = (Get-Content "$tree\src\version.txt" -Raw).Trim()
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $zip = [IO.Compression.ZipFile]::Open("$root\release.zip",'Create')
   try {
-    $files = git -C $tree ls-files -- src examples README.md CHANGELOG.md LICENSE
-    Require ($LASTEXITCODE -eq 0) 'Could not list release files'
+    $files = Get-Content "$tree\release.txt" -Encoding UTF8
     foreach ($file in $files) {
       [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,"$tree\$file",$file)
     }
@@ -327,25 +355,29 @@ Scenario 'signed update and rollback' {
   function Suspend-Tray {}
   function Exit-Tray {}
   Save-Update $new
-  Require (!(& "$AppRoot\installed-version.ps1")) 'Unconfirmed version selected'
+  $selected = & "$AppRoot\installed-version.ps1"
+  Require (!$selected) "Unconfirmed version selected, got [$selected]"
   $update.offer = $new
   try {
     Start-NewTray
-    Require ($update.ready.WaitOne(60000)) 'Tray did not signal readiness'
+    Require ($update.ready.WaitOne(60000)) "No readiness after 60s, tray exited [$($update.job.Process.HasExited)]"
     Step-Update
   } finally { Stop-Child $update.job.Process }
   $target = "$AppRoot\versions\$new"
-  Require ((& "$AppRoot\installed-version.ps1") -eq "$target\src") 'Update not selected'
+  $selected = & "$AppRoot\installed-version.ps1"
+  Require ($selected -eq "$target\src") "Expected $target\src, got [$selected]"
   Same "$tree\src\backup.ps1" "$target\src\backup.ps1"
   & "$PSHOME\powershell.exe" -NoProfile -File "$AppRoot\backup.ps1" -Force
-  Require ($LASTEXITCODE -eq 0 -and (Read-Json $status).state -eq 'ok') 'Updated backup failed'
-  $updatedRun = (Read-Json $status).run_id
+  $updated = Read-Json $status
+  Require ($LASTEXITCODE -eq 0 -and $updated.state -eq 'ok') "Updated backup exited $LASTEXITCODE, state [$($updated.state)]"
+  $updatedRun = $updated.run_id
   Start-Sleep -Seconds 1
   Move-Item $target "$root\removed"
-  Require (!(& "$AppRoot\installed-version.ps1")) 'Rollback failed'
+  $selected = & "$AppRoot\installed-version.ps1"
+  Require (!$selected) "Rollback failed, got [$selected]"
   & "$PSHOME\powershell.exe" -NoProfile -File "$AppRoot\backup.ps1" -Force
   $rolledBack = Read-Json $status
-  Require ($LASTEXITCODE -eq 0 -and $rolledBack.state -eq 'ok' -and $rolledBack.run_id -ne $updatedRun) 'Old backup failed after rollback'
-} -Snapshot -EmptyPassword
+  Require ($LASTEXITCODE -eq 0 -and $rolledBack.state -eq 'ok' -and $rolledBack.run_id -ne $updatedRun) "Rollback exit $LASTEXITCODE, state [$($rolledBack.state)], run [$($rolledBack.run_id)], previous [$updatedRun]"
+} -Snapshot -EmptyPassword -WithTasks
 if ($failed) { exit 1 }
 exit 0
