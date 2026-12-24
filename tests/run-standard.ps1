@@ -37,18 +37,28 @@ try {
 
   $scheduler = New-Object -ComObject Schedule.Service
   $scheduler.Connect()
-  $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType S4U -RunLevel Limited
-  foreach ($name in "Hourly-$id","Manual-$id") {
-    $params = @{TaskName=$name; Principal=$principal}
-    $line = "-NoProfile -File `"$work\tasks\backup.ps1`""
-    if ($name -like 'Hourly-*') {
-      $params.Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddDays(1) -RepetitionInterval (New-TimeSpan -Hours 1)
-    } else { $line += ' -Force' }
-    $params.Action = New-ScheduledTaskAction -Execute "$PSHOME\powershell.exe" -Argument $line
-    Register-ScheduledTask @params | Out-Null
-    $registered += $name
-    $scheduler.GetFolder('\').GetTask($name).SetSecurityDescriptor("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;$($local.SID))",0)
-  }
+  # Windows wants the account's password to register a task for somebody else.
+  # The logon type stays S4U, so the task itself stores no password.
+  $rights = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;$($local.SID))"
+  $plain = [Net.NetworkCredential]::new('',$secret).Password
+  try {
+    foreach ($name in "Hourly-$id","Manual-$id") {
+      $task = $scheduler.NewTask(0)
+      $task.Principal.UserId = $account
+      $task.Principal.LogonType = 2 # S4U
+      $task.Principal.RunLevel = 0  # Limited
+      $action = $task.Actions.Create(0)
+      $action.Path = "$PSHOME\powershell.exe"
+      $action.Arguments = "-NoProfile -File `"$work\tasks\backup.ps1`""
+      if ($name -like 'Hourly-*') {
+        $trigger = $task.Triggers.Create(1) # Once, then every hour
+        $trigger.StartBoundary = (Get-Date).Date.AddDays(1).ToString('s')
+        $trigger.Repetition.Interval = 'PT1H'
+      } else { $action.Arguments += ' -Force' }
+      [void]$scheduler.GetFolder('\').RegisterTaskDefinition($name,$task,2,$account,$plain,2,$rights)
+      $registered += $name
+    }
+  } finally { $plain = $null }
 
   # Leave EnvironmentVariables untouched so Windows builds the logon environment.
   $start = [Diagnostics.ProcessStartInfo]::new("$PSHOME\powershell.exe","-NoProfile -ExecutionPolicy RemoteSigned -File $stage\tests\e2e.ps1 -IKnowThisIsATestPc -Id $id")
