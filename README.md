@@ -39,6 +39,20 @@ Expect no FAIL lines and exit code 0. This checks examples, sample logs
 and a tray refresh in a temporary directory. It skips your local settings
 and does not run a backup or verify access to storage.
 
+## Tests
+
+On every push and pull request, [Windows backup tests](.github/workflows/test.yml)
+runs the tray self-test and then real restic and rclone on a disposable Windows
+runner. Each case uses made-up files in a fresh temporary folder. WebDAV listens
+only on 127.0.0.1. The tests create temporary scheduled tasks and use a
+process-specific view of Documents. A failed run keeps the test log for seven days.
+
+For a disposable Windows test PC, set `RUNNER_TEMP` to an empty local folder,
+run the workflow's verified download step, then run
+`powershell.exe -NoProfile -File .\tests\e2e.ps1 -IKnowThisIsATestPc`.
+When preparing a new release, pin the previous published zip and its SHA-256
+in the workflow for the update and rollback test.
+
 ## Install
 
 1. Copy either [snapshot.json](examples/snapshot.json) or

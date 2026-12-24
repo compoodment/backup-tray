@@ -1,0 +1,43 @@
+name: Windows backup tests
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Tray self-test
+        run: |
+          powershell.exe -NoProfile -STA -File .\src\tray.ps1 -SelfTest
+          if ($LASTEXITCODE) { throw 'Self-test failed' }
+      - name: Prepare verified Windows tools and previous release
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          function Expand-Verified($url,$hash,$name) {
+            $folder = "$env:RUNNER_TEMP\$name"
+            Invoke-WebRequest -UseBasicParsing $url -OutFile "$folder.zip"
+            if ((Get-FileHash "$folder.zip" -Algorithm SHA256).Hash -ne $hash) { throw "Wrong SHA256 for $name" }
+            Expand-Archive "$folder.zip" $folder
+          }
+          Expand-Verified https://github.com/restic/restic/releases/download/v0.18.0/restic_0.18.0_windows_amd64.zip c90cfcd577fe3d60d2529021e76bd5637bdcd19d7fa84840a40fcbbf995902de restic
+          Expand-Verified https://downloads.rclone.org/v1.70.3/rclone-v1.70.3-windows-amd64.zip 1c75923b4d3f0b3d1faf16447a442b5aaed0cfc32997b3381eb96fd087603a30 rclone
+          Expand-Verified https://github.com/compoodment/backup-tray/releases/download/v1.1.0/backup-tray-1.1.0.zip a1f28a076a4701561928247449729fd73ebaeb6f54b12e6174398110b02f878c previous
+      - name: End-to-end tests
+        run: |
+          powershell.exe -NoProfile -File .\tests\e2e.ps1 | Tee-Object "$env:RUNNER_TEMP\e2e.log"
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: e2e-log
+          path: ${{ runner.temp }}/e2e.log
+          if-no-files-found: ignore
+          retention-days: 7
