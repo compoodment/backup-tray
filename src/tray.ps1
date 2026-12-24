@@ -575,6 +575,7 @@ if ($SelfTest) {
           return '[{"Path":"edited","Size":4},{"Path":"stable","Size":4}]'
         }
         if ($scenario -eq 'listing failure') { $script:code = 1 }
+        if ($scenario -eq 'busy') { return "[{`"Path`":`"new$($state.calls)`",`"Size`":1}]" }
         return $listing
       }
       if ('--size-only' -in $argv) {
@@ -597,11 +598,12 @@ if ($SelfTest) {
       if ($state.calls -gt 1) {
         if ($argv[-2] -eq '--exclude-from') { $state.patterns = $storage[$argv[-1]] -split "`n" }
         if ($scenario -eq 'retry read error') { $script:code = 1; return }
-        if ($scenario -ne 'busy') { return }
+        if ($scenario -notin 'busy','ghost stays') { return }
       }
       $script:code = 1
       if ($scenario -eq 'read error') { return }
       if ($scenario -eq 'busy') { $storage["$report.missing"] = "new$($state.calls)"; return }
+      if ($scenario -like 'ghost*') { $storage["$report.missing"] = 'in neither list'; return }
       $storage["$report.differences"] = 'edited'
       if ($scenario -eq 'full') { $storage["$report.missing"] = 'folder/new [1]{a}*?\ file' }
       if ($scenario -eq 'mixed') {
@@ -634,6 +636,15 @@ if ($SelfTest) {
       if ($scenario -eq 'retry read error' -and $state.calls -ne 2) { return $false }
     }
     $true
+  }
+  Test-Case 'a path in neither list is checked again and never left out' {
+    $state = @{}
+    Invoke-TestCheck 'ghost gone' $state
+    if ($state.failure -or $state.calls -ne 2 -or $state.patterns -or $state.check.result -ne 'OK' -or $state.check.lateFiles -ne 0) { return $false }
+    $state = @{}
+    Invoke-TestCheck 'ghost stays' $state
+    $state.failure -and $state.calls -eq 4 -and !$state.patterns -and !$state.reason -and
+      $state.check.result -eq 'NOT CHECKED' -and $state.check.lateFiles -eq 0
   }
   Test-Case 'sample omits files already deferred during the size check' {
     $state = @{}

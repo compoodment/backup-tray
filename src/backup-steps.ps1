@@ -395,14 +395,17 @@ function Invoke-WeeklyCheck($job,$inventory) {
           if ($code -ne 0) { throw "Listing hashes failed for $($job.name) ($code)" }
           $current = Get-CheckIndex $json
           $previousCount = $late.Count
+          $unknown = $false
           foreach ($name in $reported) {
-            if (Test-LateFile $copied[$name] $current[$name]) { [void]$late.Add($name) }
+            # In neither list: a file that came and went, or a name read wrongly. Look again, never leave it out.
+            if (!$copied[$name] -and !$current[$name]) { $unknown = $true }
+            elseif (Test-LateFile $copied[$name] $current[$name]) { [void]$late.Add($name) }
             else {
               $check.result = 'DIFFERENCES'
               $run.result.reason = 'differences'
             }
           }
-          if (!$errors -and $check.result -ne 'DIFFERENCES' -and $round -lt 3 -and $late.Count -gt $previousCount) { continue }
+          if (!$errors -and $check.result -ne 'DIFFERENCES' -and $round -lt 3 -and ($unknown -or $late.Count -gt $previousCount)) { continue }
         }
         throw "Online verification failed ($exitCode): $($check.result)"
       }
