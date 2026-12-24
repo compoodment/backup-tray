@@ -317,7 +317,7 @@ Scenario 'normal rights scheduled and on demand' {
       Start-Sleep -Milliseconds 500
       $info = Get-ScheduledTaskInfo -TaskName $name
       $state = (Get-ScheduledTask -TaskName $name).State
-      Require ((Get-Date) -lt $deadline) "Task timed out ($state)"
+      Require ((Get-Date) -lt $deadline) "Task $name timed out ($state), last run [$($info.LastRunTime)], result [$($info.LastTaskResult)]"
     } until ($state -eq 'Ready' -and $info.LastRunTime.Year -gt 2000)
     Require ($info.LastTaskResult -eq 0) "Task returned $($info.LastTaskResult)"
     $run = Read-Json $status

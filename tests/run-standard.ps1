@@ -15,6 +15,9 @@ try {
   if ($local.SID -notin (Get-LocalGroupMember -SID 'S-1-5-32-545').SID) {
     Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $local
   }
+  # Performance Log Users may log on as a batch job, which an S4U task needs.
+  # Its only other right is performance logging; it can't read past file permissions.
+  Add-LocalGroupMember -SID 'S-1-5-32-559' -Member $local
   foreach ($folder in $stage,$work) {
     New-Item -ItemType Directory -Path $folder | Out-Null
     $rights = if ($folder -eq $stage) { 'RX' } else { 'F' }
