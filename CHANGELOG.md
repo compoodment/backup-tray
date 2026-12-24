@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0
+
+* Show an upward arrow on the tray icon and a note in its tooltip while an
+  update is ready, even during a backup or alongside a warning.
+* Offer an **Update** button in the backup window as well as **Update now**
+  in the tray menu.
+* Keep showing the right status while the backup is replacing its status file.
+
 ## 1.1.1
 
 * Retry weekly checks without files that changed, appeared or disappeared

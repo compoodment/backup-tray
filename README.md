@@ -122,6 +122,11 @@ in the workflow for the update and rollback test.
    `dataDirectory\logs` and try a restore. Use `-Demo` to preview the tray or
    `-Check` to print status. Restart the tray after editing the config.
 
+To preview the window without a configuration, run
+`powershell.exe -NoProfile -STA -File .\src\tray.ps1 -ExportPanel FOLDER`.
+It saves 40 PNGs in the folder you specify, covering both languages, light
+and dark themes, and 100% and 150% display scales.
+
 ## Configuration
 
 Use UTF-8 JSON. Double backslashes inside JSON strings. Windows paths and
@@ -263,9 +268,10 @@ See the run’s `.differences` and `.missing` files in `logs`.
 
 When you sign in, and at most once a day, the tray asks GitHub for the newest
 release, without a login. GitHub sees the internet address of your PC when it
-checks. If there is a new version, you get a single message and the
-menu of the icon shows **Update now** until you have it. Nothing is installed
-without that click. Without internet the tray tries again the next day.
+checks. When an update is ready, you get one message and an upward arrow
+appears on the tray icon. Click the icon and choose **Update**, or right-click
+it and choose **Update now**. Nothing is installed until you choose to update.
+Without internet the tray tries again the next day.
 
 After the click the app downloads the release and checks that it is newer and
 signed with the key belonging to the installed version (`src/update-key.xml`,

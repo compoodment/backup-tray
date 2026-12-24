@@ -1,9 +1,124 @@
 ﻿# Windows PowerShell 5.1. Use -Demo to preview or -Check to print a status snapshot.
 param([switch]$SelfTest, [switch]$Demo, [switch]$Check, [string]$LogDir = '',
-  [string]$AppRoot, [switch]$FindUpdate, [string]$PrepareUpdate, [string]$ReadyEvent) # used by updates
+  [string]$AppRoot, [switch]$FindUpdate, [string]$PrepareUpdate, [string]$ReadyEvent, [string]$ExportIcons, [string]$ExportPanel)
 # The icon runs in a hidden console: a progress bar (CIM, scheduled-task cmdlets) has no screen to draw on and throws.
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
+function C([int]$r, [int]$g, [int]$b) { [System.Drawing.Color]::FromArgb($r, $g, $b) }
+function New-Pt([double]$x, [double]$y) { New-Object System.Drawing.PointF([single]$x, [single]$y) }
+
+function New-Box([int]$size, [string]$glyph, [int]$angle, $ink, $blue, $amber, [bool]$marked = $false) {
+  $bmp = New-Object System.Drawing.Bitmap($size, $size)
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.SmoothingMode = 'AntiAlias'
+  $g.ScaleTransform([single]($size / 24.0), [single]($size / 24.0))
+  $w = 2.0; if ($size -ge 24) { $w = 1.6 }
+  $pen = New-Object System.Drawing.Pen($ink, [single]$w)
+  $pen.LineJoin = 'Round'
+  $g.DrawRectangle($pen, [single]2.5, [single]3.0, [single]19.0, [single]5.0)
+  $g.DrawLines($pen, [System.Drawing.PointF[]]@((New-Pt 4 8), (New-Pt 4 21), (New-Pt 20 21), (New-Pt 20 8)))
+  $pen.Dispose()
+  if ($marked) {
+    # Clear only the box. Draw the status on top, at its normal size.
+    # At 16 px the centre is (12,3), with radii of 3 and 4 whole pixels.
+    $radius = if ($size -eq 16) { 4.5 } else { 5.25 }
+    $gap = if ($size -eq 16) { 1.5 } else { 1.0 }
+    $cy = if ($size -eq 16) { 4.5 } else { 5.25 }
+    $outer = $radius + $gap
+    $g.SmoothingMode = 'None'
+    $g.CompositingMode = 'SourceCopy'
+    $g.FillEllipse([Drawing.Brushes]::Transparent, [single](18-$outer), [single]($cy-$outer), [single](2*$outer), [single](2*$outer))
+    $g.CompositingMode = 'SourceOver'
+    $g.SmoothingMode = 'AntiAlias'
+    $disc = New-Object Drawing.SolidBrush($ink)
+    $g.FillEllipse($disc, [single](18-$radius), [single]($cy-$radius), [single](2*$radius), [single](2*$radius))
+    $disc.Dispose()
+    $contrast = if ($ink.GetBrightness() -gt 0.5) { [Drawing.Color]::Black } else { [Drawing.Color]::White }
+    $saved = $g.Save()
+    $g.TranslateTransform([single]18, [single]$cy)
+    $g.ScaleTransform([single]($radius/5.5), [single]($radius/5.5))
+    $g.TranslateTransform([single]-18, [single]-5)
+    $arrow = New-Object Drawing.Pen($contrast, [single]1.9)
+    $arrow.LineJoin = 'Round'
+    $g.DrawLines($arrow, [Drawing.PointF[]]@((New-Pt 15 5.5), (New-Pt 18 2.5), (New-Pt 21 5.5)))
+    $g.DrawLine($arrow, 18, 3, 18, 8)
+    $arrow.Dispose()
+    $g.Restore($saved)
+  }
+  $p = $null
+  switch ($glyph) {
+    'spin' { $p = New-Object System.Drawing.Pen($blue, [single]2.4); $p.StartCap = 'Round'; $p.EndCap = 'Round'
+             $g.DrawArc($p, [single]8.5, [single]11.0, [single]7.0, [single]7.0, [single]$angle, [single]270) }
+    'tick' { $p = New-Object System.Drawing.Pen($ink, [single]2.4); $p.StartCap = 'Round'; $p.EndCap = 'Round'; $p.LineJoin = 'Round'
+             $g.DrawLines($p, [System.Drawing.PointF[]]@((New-Pt 8.5 14.8), (New-Pt 11 17.3), (New-Pt 15.8 12))) }
+    'warn' { $p = New-Object System.Drawing.Pen($amber, [single]2.6); $p.StartCap = 'Round'; $p.EndCap = 'Round'
+             $g.DrawLine($p, [single]12, [single]11.0, [single]12, [single]15.2)
+             $dotBrush = New-Object System.Drawing.SolidBrush($amber)
+             $g.FillEllipse($dotBrush, [single]10.6, [single]16.6, [single]2.8, [single]2.8); $dotBrush.Dispose() }
+  }
+  if ($p) { $p.Dispose() }
+  $g.Dispose()
+  return $bmp
+}
+$trayFrames = @{ok='tick'; warn='warn'; none='none'}
+foreach ($i in 0..7) { $trayFrames["spin$i"] = 'spin' }
+foreach ($name in @($trayFrames.Keys)) { $trayFrames["ready-$name"] = $trayFrames[$name] }
+
+function New-TrayBitmap([int]$size, $name, $light) {
+  $angle = 0
+  if ($name -match 'spin(\d)$') { $angle = 45 * [int]$Matches[1] }
+  if ($light) { $ink = C 27 27 27; $blue = C 0 95 184; $amber = C 179 89 0 }
+  else { $ink = C 255 255 255; $blue = C 96 205 255; $amber = C 255 179 71 }
+  New-Box $size $trayFrames[$name] $angle $ink $blue $amber ($name -like 'ready-*')
+}
+
+if ($PSBoundParameters.ContainsKey('ExportIcons')) {
+  Add-Type -AssemblyName System.Drawing
+  $folder = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ExportIcons))
+  foreach ($theme in 'light','dark') {
+    $light = $theme -eq 'light'
+    $bg = if ($light) { C 249 249 249 } else { C 43 43 43 }
+    foreach ($size in 16,20,24,32) {
+      foreach ($name in $trayFrames.Keys) {
+        $bmp = New-TrayBitmap $size $name $light
+        try {
+          $preview = New-Object Drawing.Bitmap($size, $size)
+          try {
+            $g = [Drawing.Graphics]::FromImage($preview)
+            try { $g.Clear($bg); $g.DrawImageUnscaled($bmp, 0, 0) } finally { $g.Dispose() }
+            $preview.Save("$($folder.FullName)\$theme-$size-$name.png", [Drawing.Imaging.ImageFormat]::Png)
+          } finally { $preview.Dispose() }
+        } finally { $bmp.Dispose() }
+      }
+    }
+  }
+  exit 0
+}
+
+function Test-UpdateReady {
+  return ($update.offer -and $update.phase -notin 'prepare','start')
+}
+function Get-TrayFrame($s, $frame) {
+  $prefix = if (Test-UpdateReady) { 'ready-' } else { '' }
+  if ($s.SkipAttention -or $s.State -in 'failed','old','full','unfinished','check') { return "${prefix}warn" }
+  if ($s.State -eq 'running') { return "${prefix}spin$frame" }
+  if ($s.State -eq 'ok') { return "${prefix}ok" }
+  return "${prefix}none"
+}
+function Format-TrayTip([string]$title) {
+  $suffix = ''
+  if (Test-UpdateReady) {
+    $suffix = $Dot + $(if ($dutch) { 'Update klaar' } else { 'Update ready' })
+  }
+  return $title.Substring(0, [Math]::Min($title.Length, 63 - $suffix.Length)) + $suffix
+}
+
+$exporting = $PSBoundParameters.ContainsKey('ExportPanel')
+if ($exporting) {
+  if ($PSBoundParameters.Count -ne 1 -or !$ExportPanel) { throw 'Use -ExportPanel FOLDER on its own' }
+  $Demo = $true
+  $config = @{}
+} else {
 if (!$AppRoot) {
   $installed = & "$PSScriptRoot\installed-version.ps1"
   if ($installed) { & "$installed\tray.ps1" @PSBoundParameters -AppRoot $PSScriptRoot; exit $LASTEXITCODE }
@@ -21,11 +136,13 @@ $checkPath = Join-Path $LogDir $checkName
 $usagePath = Join-Path $base $usageName
 $NoteFile = Join-Path $AppRoot 'notified.txt'
 $ErrFile = Join-Path $AppRoot 'tray-error.log'
+}
 $themePath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
 $demoFiles = 'Pictures/2024/summer/IMG_2041.jpg','Documents/school/notes.docx'
 $tailLimit = 256KB
 
 # Every word on screen
+function Get-Words {
 $W = @{
   Running     = 'Backing up'
   Done        = 'Backup done'
@@ -131,12 +248,17 @@ $W.BusyWeek = if ($dutch) { 'Al 7 dagen in gebruik. Sluit het programma en probe
 $W.Retry = if ($dutch) { 'Opnieuw proberen' } else { 'Try again' }
 $W.WaitStop = if ($dutch) { 'De huidige stap wordt eerst afgemaakt' } else { 'Waiting for the current step to finish' }
 $W.Stopped = if ($dutch) { 'Back-up gestopt' } else { 'Backup stopped' }
+$W.UpdateShort = if ($dutch) { 'Bijwerken' } else { 'Update' }
+$W.UpdatingShort = if ($dutch) { 'Bezig met bijwerken' } else { 'Updating' }
+return $W
+}
+$W = Get-Words
 $Dot = ' ' + [char]0x00B7 + ' '
 $ArrowRight = [char]0x25B8
 $ArrowDown  = [char]0x25BE
 
 function Write-Err([string]$m) {
-  if ($SelfTest -or ($Check -and $Demo)) { throw $m }
+  if ($exporting -or $SelfTest -or ($Check -and $Demo)) { throw $m }
   try { Add-Content -Encoding UTF8 -LiteralPath $ErrFile -Value ('{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $m) } catch { Write-Warning "Tray log: $_" }
 }
 
@@ -278,7 +400,13 @@ function Get-Status {
   $now = Get-Date
   $s = @{State='unknown'; Percent=-1; Files=@(); Step=''; Busy=$false}
   try {
-    $record = Read-Text $statusPath | ConvertFrom-Json
+    $text = Read-Text $statusPath
+    # A record seen before can be missing for a moment while the backup replaces it.
+    for ($try = 0; !$text -and $script:status.Id -and $try -lt 25; $try++) {
+      Start-Sleep -Milliseconds 10
+      $text = Read-Text $statusPath
+    }
+    $record = $text | ConvertFrom-Json
     $s.Busy = Get-BackupTaskRunning
     if ($isCloud) {
       # Confirmed differences take priority over an incomplete check.
@@ -513,6 +641,74 @@ if ($SelfTest) {
     } catch { $script:failures++; Write-Output "FAIL ${name}: $_" }
   }
   . "$PSScriptRoot\backup-steps.ps1"
+  Test-Case 'update mark follows the offer on every tray frame' {
+    $cases = @{ok='ok'; failed='warn'; old='warn'; full='warn'; unfinished='warn'; check='warn'; unknown='none'}
+    foreach ($phase in 'absent','find','prepare','start','') {
+      $update = @{phase=$phase; offer='1.2.0'}
+      if ($phase -eq 'absent') { $update.offer = $null }
+      $prefix = if ($phase -in 'find','') { 'ready-' } else { '' }
+      foreach ($state in $cases.Keys) {
+        $key = Get-TrayFrame @{State=$state} 0
+        if ($key -ne ($prefix + $cases[$state]) -or !$trayFrames.ContainsKey($key)) { throw "$phase $state gave $key" }
+      }
+      if ((Get-TrayFrame @{State='ok';SkipAttention=$true} 0) -ne "${prefix}warn") { return $false }
+      foreach ($frame in 0..7) {
+        $key = Get-TrayFrame @{State='running'} $frame
+        if ($key -ne "${prefix}spin$frame" -or !$trayFrames.ContainsKey($key)) { throw "$phase frame $frame gave $key" }
+      }
+    }
+    $true
+  }
+  Test-Case 'update text fits the 63-character tray tip in both languages' {
+    foreach ($dutch in $false,$true) {
+      $update = @{offer='1.2.0'; phase=''}
+      $suffix = if ($dutch) { 'Update klaar' } else { 'Update ready' }
+      $tip = Format-TrayTip ('x' * 80)
+      if ($tip.Length -ne 63 -or !$tip.EndsWith($Dot + $suffix)) { return $false }
+      $update.phase = 'prepare'
+      if ((Format-TrayTip 'short') -ne 'short') { return $false }
+      $update.phase = ''; $update.offer = $null
+      if ((Format-TrayTip ('x' * 80)) -ne ('x' * 63)) { return $false }
+    }
+    $true
+  }
+  Test-Case 'plain tray frames match the original box pixel for pixel' {
+    Add-Type -AssemblyName System.Drawing
+    foreach ($light in $false,$true) {
+      if ($light) { $ink = C 27 27 27; $blue = C 0 95 184; $amber = C 179 89 0 }
+      else { $ink = C 255 255 255; $blue = C 96 205 255; $amber = C 255 179 71 }
+      foreach ($size in 16,20,24,32) {
+        foreach ($name in 'ok','warn','none','spin0','spin1','spin2','spin3','spin4','spin5','spin6','spin7') {
+          $glyph = switch ($name) { ok {'tick'} warn {'warn'} none {'none'} default {'spin'} }
+          $angle = if ($glyph -eq 'spin') { [int]$name.Substring(4) * 45 } else { 0 }
+          $expected = New-Box $size $glyph $angle $ink $blue $amber
+          $actual = New-TrayBitmap $size $name $light
+          $marked = New-TrayBitmap $size "ready-$name" $light
+          try {
+            $different = $false
+            for ($x = 0; $x -lt $size; $x++) {
+              for ($y = 0; $y -lt $size; $y++) {
+                $pixel = $actual.GetPixel($x,$y).ToArgb()
+                if ($pixel -ne $expected.GetPixel($x,$y).ToArgb()) { throw "$name $size changed at $x,$y" }
+                if ($pixel -ne $marked.GetPixel($x,$y).ToArgb()) {
+                  $different = $true
+                  $dx = $x - 18 * $size / 24
+                  $dy = if ($size -eq 16) { $y - 3 } else { $y - 5.25 * $size / 24 }
+                  $limit = if ($size -eq 16) { 4 } else { 6.25 * $size / 24 }
+                  # Include pixels whose area intersects the circular edge.
+                  $dx = [Math]::Max(0.0, [Math]::Abs($dx) - 0.5)
+                  $dy = [Math]::Max(0.0, [Math]::Abs($dy) - 0.5)
+                  if ($dx*$dx + $dy*$dy -gt $limit*$limit) { throw "$name $size outside mark at $x,$y" }
+                }
+              }
+            }
+            if (!$different) { throw "$name $size has no mark" }
+          } finally { $expected.Dispose(); $actual.Dispose(); $marked.Dispose() }
+        }
+      }
+    }
+    $true
+  }
   Test-Case 'incomplete snapshots identify unreadable files in both languages' {
     foreach ($set in 'restic','windows','wsl') {
       $record = @{phase='snapshot';result=@{$set=3}}
@@ -968,6 +1164,18 @@ if ($SelfTest) {
     function Test-RunOwner($record) { return $false }
     $s = Get-Status
     $s.State -eq 'starting' -and $s.Unfinished -and !$s.Id
+  }
+  Test-Case 'reading waits while a file is being replaced' {
+    $path = "$env:TEMP\backup-read-$([guid]::NewGuid()).txt"
+    [IO.File]::WriteAllText($path,'whole')
+    $lock = [IO.File]::Open($path,'Open','ReadWrite','None')
+    $release = [PowerShell]::Create().AddScript('param($lock) Start-Sleep -Milliseconds 80; $lock.Dispose()').AddArgument($lock)
+    try {
+      $pending = $release.BeginInvoke()
+      $text = Read-Text $path
+      [void]$release.EndInvoke($pending)
+      $text -ceq 'whole'
+    } finally { $lock.Dispose(); $release.Dispose(); [IO.File]::Delete($path) }
   }
   Test-Case 'status.json' {
     function Test-RunOwner($record) { return $true }
@@ -1476,10 +1684,9 @@ if ($file -eq 'replay.json') {
       $true
     } finally { Remove-Item -LiteralPath $dir -Recurse -Force }
   }
-  if ($script:failures) { exit 1 }
-  exit 0
 }
 
+if (!$SelfTest -and !$exporting) {
 # Check reminder identities every refresh, even when the icon stays the same.
 $script:notes = @{}
 $script:firstSeen = $null
@@ -1490,23 +1697,24 @@ if (!$Demo -and (Test-Path -LiteralPath $NoteFile)) {
   }
 }
 if ($Check) { Get-Status | ConvertTo-Json -Depth 3; exit 0 }
-
+}
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-Add-Type -Namespace BackupTray -Name Native -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
+Add-Type -Namespace BackupTray -Name Native -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr icon);'
 [void][BackupTray.Native]::SetProcessDPIAware()
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
+if (!$SelfTest -and !$exporting) {
 $mutexName = 'Local\BackupTray'
 if ($Demo) { $mutexName = 'Local\BackupTrayDemo' }
 $script:mutex = New-Object System.Threading.Mutex($false, $mutexName)
 if (-not $Check -and -not $script:mutex.WaitOne(0)) { exit 0 }   # -Check only reads, so it may run beside the icon
-
+}
 # Demo: every look in turn, 12 seconds each
 $script:demoStart = Get-Date
-function Get-DemoStatus {
-  $sec = ((Get-Date) - $script:demoStart).TotalSeconds
-  $phase = [int][math]::Floor($sec / 12) % 4
+function Get-DemoStatus($sec = ((Get-Date) - $script:demoStart).TotalSeconds) {
+  $phase = [int][math]::Floor($sec / 12) % 5
+  $update.offer = if ($phase -eq 4) { 'demo' }
   $yesterday = (Get-Date).Date.AddDays(-1).AddHours(19).AddMinutes(11)
   $s = @{ State = 'ok'; Step = ''; Percent = -1; DoneGB = ''; TotalGB = ''; Eta = ''; Files = @()
           Anchor = $yesterday; LastOk = $yesterday; LastEnd = $yesterday; LastFailed = $false; New = 1204; Changed = 87; Minutes = 12 }
@@ -1523,68 +1731,25 @@ function Get-DemoStatus {
   return $s
 }
 
+function Initialize-Panel {
+$preview = $SelfTest -or $exporting
 # Theme: dark, like Windows 11's own flyouts
-function C([int]$r, [int]$g, [int]$b) { [System.Drawing.Color]::FromArgb($r, $g, $b) }
 $colorBg = C 43 43 43; $colorCard = C 50 50 50; $colorLine = C 61 61 61; $colorTrack = C 69 69 69
 $colorText = C 255 255 255; $colorSub = C 197 197 197; $colorAccent = C 96 205 255; $colorWarn = C 255 179 71
 $colorOff = C 55 55 55; $colorOffText = C 138 138 138; $colorOnText = [System.Drawing.Color]::Black
-$lightTheme = $false
-try { $lightTheme = (Get-ItemPropertyValue $themePath SystemUsesLightTheme) -eq 1 } catch { Write-Err "Display: $_" }
 if ($lightTheme) {   # like Windows 11's light flyouts
   $colorBg = C 249 249 249; $colorCard = C 255 255 255; $colorLine = C 229 229 229; $colorTrack = C 214 214 214
   $colorText = C 27 27 27; $colorSub = C 93 93 93; $colorAccent = C 0 95 184; $colorWarn = C 157 93 0
   $colorOff = C 229 229 229; $colorOffText = C 120 120 120; $colorOnText = [System.Drawing.Color]::White
 }
 
-# Icons: a box with a lid, and in it a turning circle, a tick or an exclamation mark
-$light = $lightTheme
-$trayInk = $colorText; $trayWarn = $colorWarn; $trayBlue = $colorAccent
-if ($light) { $trayInk = C 27 27 27; $trayWarn = C 179 89 0; $trayBlue = C 0 95 184 }
-
-function New-Pt([double]$x, [double]$y) { New-Object System.Drawing.PointF([single]$x, [single]$y) }
-
-function New-Box([int]$size, [string]$glyph, [int]$angle, $ink, $blue, $amber) {
-  $bmp = New-Object System.Drawing.Bitmap($size, $size)
-  $g = [System.Drawing.Graphics]::FromImage($bmp)
-  $g.SmoothingMode = 'AntiAlias'
-  $g.ScaleTransform([single]($size / 24.0), [single]($size / 24.0))
-  $w = 2.0; if ($size -ge 24) { $w = 1.6 }
-  $pen = New-Object System.Drawing.Pen($ink, [single]$w)
-  $pen.LineJoin = 'Round'
-  $g.DrawRectangle($pen, [single]2.5, [single]3.0, [single]19.0, [single]5.0)
-  $g.DrawLines($pen, [System.Drawing.PointF[]]@((New-Pt 4 8), (New-Pt 4 21), (New-Pt 20 21), (New-Pt 20 8)))
-  switch ($glyph) {
-    'spin' { $p = New-Object System.Drawing.Pen($blue, [single]2.4); $p.StartCap = 'Round'; $p.EndCap = 'Round'
-             $g.DrawArc($p, [single]8.5, [single]11.0, [single]7.0, [single]7.0, [single]$angle, [single]270) }
-    'tick' { $p = New-Object System.Drawing.Pen($ink, [single]2.4); $p.StartCap = 'Round'; $p.EndCap = 'Round'; $p.LineJoin = 'Round'
-             $g.DrawLines($p, [System.Drawing.PointF[]]@((New-Pt 8.5 14.8), (New-Pt 11 17.3), (New-Pt 15.8 12))) }
-    'warn' { $p = New-Object System.Drawing.Pen($amber, [single]2.6); $p.StartCap = 'Round'; $p.EndCap = 'Round'
-             $g.DrawLine($p, [single]12, [single]11.0, [single]12, [single]15.2)
-             $g.FillEllipse((New-Object System.Drawing.SolidBrush($amber)), [single]10.6, [single]16.6, [single]2.8, [single]2.8) }
-  }
-  $g.Dispose()
-  return $bmp
-}
-function New-TrayIcon([string]$glyph, [int]$angle) {
-  $size = [System.Windows.Forms.SystemInformation]::SmallIconSize.Width
-  if ($size -lt 16) { $size = 16 }
-  return [System.Drawing.Icon]::FromHandle((New-Box $size $glyph $angle $trayInk $trayBlue $trayWarn).GetHicon())
-}
-
-$Icons = @{ ok = (New-TrayIcon 'tick' 0); warn = (New-TrayIcon 'warn' 0); none = (New-TrayIcon 'none' 0) }
-$Spin = @(); for ($a = 0; $a -lt 360; $a += 45) { $Spin += (New-TrayIcon 'spin' $a) }
-
-# The window that opens on a click
-$k = 1.0
-try { $gg = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero); $k = $gg.DpiX / 96.0; $gg.Dispose() } catch { Write-Err "Display: $_" }
 function Px([double]$n) { [int][math]::Round($n * $k) }
 $IW = Px 330      # inner width
 $Big = @{ ok = (New-Box (Px 28) 'tick' 0 $colorText $colorAccent $colorWarn); warn = (New-Box (Px 28) 'warn' 0 $colorText $colorAccent $colorWarn); none = (New-Box (Px 28) 'none' 0 $colorText $colorAccent $colorWarn) }
 $BigSpin = @(); for ($a = 0; $a -lt 360; $a += 45) { $BigSpin += (New-Box (Px 28) 'spin' $a $colorText $colorAccent $colorWarn) }
 
-Add-Type -Namespace BackupTray -Name Dwm -MemberDefinition '[DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(System.IntPtr h, int a, ref int v, int s);'
-
 function F([single]$size, [string]$style = 'Regular', [string]$family = 'Segoe UI') {
+  if ($preview) { $size = $size * $k / $screenScale }
   New-Object System.Drawing.Font($family, $size, [System.Drawing.FontStyle]$style)
 }
 function Pad([int]$l, [int]$t, [int]$r, [int]$b) { New-Object System.Windows.Forms.Padding((Px $l), (Px $t), (Px $r), (Px $b)) }
@@ -1620,7 +1785,14 @@ $form.Font = F 10
 
 $root = New-Stack
 $root.Padding = Pad 20 20 20 16
-$form.Controls.Add($root)
+if ($preview) {
+  # A hidden form makes every child report Visible=false. Render its client
+  # area independently so WinForms lays out the same visible rows.
+  $root.Font = $form.Font
+  $root.BackColor = $form.BackColor
+  $root.ForeColor = $form.ForeColor
+  $root.CreateControl()
+} else { $form.Controls.Add($root) }
 
 # Header: icon, title, subtitle
 $head = New-Object System.Windows.Forms.TableLayoutPanel
@@ -1698,9 +1870,33 @@ $lLast = New-Text 9 $colorSub
 $btn = New-Object System.Windows.Forms.Button
 $btn.Text = $W.Now; $btn.FlatStyle = 'Flat'; $btn.FlatAppearance.BorderSize = 0
 $btn.Font = F 9.5 'Bold'; $btn.Size = New-Object System.Drawing.Size((Px 140), (Px 36)); $btn.Cursor = 'Hand'
-$btn.Dock = 'Right'
-$lLast.Dock = 'Left'; $lLast.AutoSize = $false; $lLast.TextAlign = 'MiddleLeft'; $lLast.Size = New-Object System.Drawing.Size(($IW - (Px 130)), (Px 36))
-$foot.Controls.Add($lLast); $foot.Controls.Add($btn)
+$btn.Left = $IW - $btn.Width
+$btn.TabIndex = 0
+$btnUpdate = New-Object System.Windows.Forms.Button
+$btnUpdate.FlatStyle = 'Flat'; $btnUpdate.FlatAppearance.BorderColor = $colorAccent
+$btnUpdate.ForeColor = $colorAccent; $btnUpdate.BackColor = $colorBg
+$btnUpdate.Font = F 9.5; $btnUpdate.Cursor = 'Hand'; $btnUpdate.TabIndex = 1
+$btnUpdate.Height = $btn.Height; $btnUpdate.Visible = $false
+$updateClick = {
+  try {
+    if (!$Demo) {
+      Request-Update
+      Update-Tray $script:status
+      if ($form.Visible) { Update-Form $script:status }
+    }
+  } catch { Write-Err "Update: $_" }
+}
+$btnUpdate.Add_Click($updateClick)
+# Windows draws the text of a disabled flat button in a fixed dark grey, unreadable on a dark background.
+$btnUpdate.Add_Paint({ param($button,$e)
+  if ($button.Enabled) { return }
+  $area = [Drawing.Rectangle]::Inflate($button.ClientRectangle, -2, -2)
+  $brush = New-Object Drawing.SolidBrush($button.BackColor)
+  $e.Graphics.FillRectangle($brush, $area); $brush.Dispose()
+  [Windows.Forms.TextRenderer]::DrawText($e.Graphics, $button.Text, $button.Font, $area, $colorSub, 'HorizontalCenter, VerticalCenter, SingleLine')
+})
+$lLast.AutoSize = $false; $lLast.TextAlign = 'MiddleLeft'; $lLast.Size = New-Object System.Drawing.Size(($IW - (Px 130)), (Px 36))
+$foot.Controls.Add($lLast); $foot.Controls.Add($btn); $foot.Controls.Add($btnUpdate)
 $root.Controls.Add($foot)
 
 $script:requestPending = $false
@@ -1720,6 +1916,33 @@ function Set-Button([bool]$on) {
   Set-ControlValue $btn 'Enabled' ($on)
   if ($on) { Set-ControlValue $btn 'BackColor' ($colorAccent); Set-ControlValue $btn 'ForeColor' ($colorOnText) }
   else { Set-ControlValue $btn 'BackColor' ($colorOff); Set-ControlValue $btn 'ForeColor' ($colorOffText) }
+}
+
+function Set-Footer {
+  $space = if ($btn.Visible) { $IW - (Px 150) } else { $IW }
+  $height = $btn.Height
+  Set-ControlValue $lLast AutoEllipsis ([bool]$update.offer)
+  Set-ControlValue $btnUpdate Visible ([bool]$update.offer)
+  if ($update.offer) {
+    $installing = $update.phase -in 'prepare','start'
+    Set-ControlValue $btnUpdate Enabled (!$update.phase)
+    Set-ControlValue $btnUpdate Text $(if ($installing) { $W.UpdatingShort } else { $W.UpdateShort })
+    Set-ControlValue $btnUpdate AccessibleName ($(if ($installing) { $W.Updating } else { $W.UpdateNow }) -f $update.offer)
+    $width = [Windows.Forms.TextRenderer]::MeasureText($btnUpdate.Text, $btnUpdate.Font).Width + (Px 20)
+    $remaining = $space - $width - (Px 10)
+    if ($remaining -lt [Windows.Forms.TextRenderer]::MeasureText($lLast.Text, $lLast.Font).Width) {
+      $top = $btn.Height + (Px 8)
+      $height = $top + $btn.Height
+      $left = $IW - $width
+    } else {
+      $top = 0
+      $left = $space - $width
+      $space = $remaining
+    }
+    $btnUpdate.SetBounds($left, $top, $width, $btn.Height)
+  }
+  Set-ControlValue $lLast Width $space
+  Set-ControlValue $foot Height $height
 }
 
 function Update-Form($s) {
@@ -1785,13 +2008,126 @@ function Update-Form($s) {
     if ($isRun) { Set-ControlValue $btn 'Text' ($W.Stop) } elseif ($s.State -in 'failed','unfinished') { Set-ControlValue $btn Text $W.Retry } else { Set-ControlValue $btn 'Text' ($W.Now) }
     Set-Button (($canStart -or ($isRun -and !$s.Stopping -and !$s.Publishing)) -and !$script:requestPending)
     Set-ControlValue $btn 'Visible' ($canStart -or ($isRun -and !$s.Stopping -and !$s.Publishing))
-    if ($btn.Visible) { Set-ControlValue $lLast 'Width' ($IW - (Px 150)) } else { Set-ControlValue $lLast 'Width' ($IW) }
+    Set-Footer
   } finally {
     $root.ResumeLayout($true)
     $form.ResumeLayout($true)
   }
   if ($form.Visible) { Place-Form }
 }
+
+} # Initialize-Panel
+
+# Exercise the same controls and demo data without a tray or message loop.
+function Invoke-PanelPreviews($folder) {
+  $Demo = $true
+  $intervalHours = 1
+  $quota = 1000000000000
+  $update = @{offer=$null; phase=''}
+  $gg = [Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+  try { $screenScale = $gg.DpiX / 96.0 } finally { $gg.Dispose() }
+  $samples = [ordered]@{ok=12; 'ok-update'=12; 'running-update'=6; 'failed-update'=24; updating=12}
+  foreach ($language in 'en','nl') {
+    $dutch = $language -eq 'nl'
+    $W = Get-Words
+    foreach ($theme in 'light','dark') {
+      $lightTheme = $theme -eq 'light'
+      foreach ($percent in 100,150) {
+        $k = $percent / 100.0
+        . Initialize-Panel
+        try {
+          foreach ($sample in $samples.Keys) {
+            $name = "$language-$theme-$percent-$sample"
+            $s = Get-DemoStatus $samples[$sample]
+            $update.offer = if ($sample -ne 'ok') { '1.2.0' }
+            $update.phase = if ($sample -eq 'updating') { 'prepare' } else { '' }
+            Update-Form $s
+            if ($s.State -eq 'running') { $pic.Image = $BigSpin[0] }
+            $root.Size = $root.GetPreferredSize([Drawing.Size]::Empty)
+            $root.PerformLayout()
+            if ($SelfTest) {
+              if ($btnUpdate.Visible -ne ($sample -ne 'ok') -or !$btn.Visible) { throw "$name visibility" }
+              if ($btnUpdate.Visible) {
+                if ($btnUpdate.Enabled -ne ($sample -ne 'updating')) { throw "$name enabled" }
+                if (!$btnUpdate.TabStop -or $btnUpdate.AccessibleName -notlike '*1.2.0*') { throw "$name accessibility" }
+              }
+              foreach ($control in $foot.Controls) {
+                if (!$control.Visible) { continue }
+                if (!$foot.ClientRectangle.Contains($control.Bounds)) { throw "$name outside footer" }
+                foreach ($other in $foot.Controls) {
+                  if ($other.Visible -and $other -ne $control -and $control.Bounds.IntersectsWith($other.Bounds)) {
+                    throw "$name overlapping footer controls"
+                  }
+                }
+              }
+              if ($sample -eq 'updating') {
+                $update.phase = 'start'
+                Set-Footer
+                if (!$btnUpdate.Visible -or $btnUpdate.Enabled -or $btnUpdate.Text -ne $W.UpdatingShort) { throw "$name starting" }
+                $update.offer = $null
+                Set-Footer
+                if ($btnUpdate.Visible -or $foot.Height -ne $btn.Height) { throw "$name offer removed" }
+              }
+              if ($sample -eq 'ok-update') {
+                $script:updateClicks = 0
+                $Demo = $false
+                try { $btnUpdate.PerformClick() } finally { $Demo = $true }
+                if ($script:updateClicks -ne 1) { throw "$name update click count $script:updateClicks" }
+              }
+            } else {
+              $bitmap = New-Object Drawing.Bitmap($root.Width, $root.Height)
+              try {
+                $root.DrawToBitmap($bitmap, $root.ClientRectangle)
+                $bitmap.Save("$($folder.FullName)\$name.png", [Drawing.Imaging.ImageFormat]::Png)
+              } finally { $bitmap.Dispose() }
+            }
+          }
+        } finally {
+          $root.Dispose()
+          $form.Dispose()
+          foreach ($image in $Big.Values) { $image.Dispose() }
+          foreach ($image in $BigSpin) { $image.Dispose() }
+        }
+      }
+    }
+  }
+}
+
+if ($SelfTest) {
+  function Request-Update { $script:updateClicks++ }
+  function Update-Tray {}
+  Test-Case 'update button, click and footer layout in every panel preview' {
+    Invoke-PanelPreviews
+    $true
+  }
+  if ($script:failures) { exit 1 }
+  exit 0
+}
+if ($exporting) {
+  $folder = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ExportPanel))
+  Invoke-PanelPreviews $folder
+  exit 0
+}
+
+$lightTheme = $false
+try { $lightTheme = (Get-ItemPropertyValue $themePath SystemUsesLightTheme) -eq 1 } catch { Write-Err "Display: $_" }
+$Icons = @{}
+$size = [Math]::Max(16, [System.Windows.Forms.SystemInformation]::SmallIconSize.Width)
+foreach ($name in $trayFrames.Keys) {
+  $bmp = New-TrayBitmap $size $name $lightTheme
+  try {
+    $handle = $bmp.GetHicon()
+    try { $Icons[$name] = [Drawing.Icon]::FromHandle($handle).Clone() }
+    finally { [void][BackupTray.Native]::DestroyIcon($handle) }
+  } finally { $bmp.Dispose() }
+}
+
+# The window that opens on a click
+$k = 1.0
+try { $gg = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero); $k = $gg.DpiX / 96.0; $gg.Dispose() } catch { Write-Err "Display: $_" }
+Add-Type -Namespace BackupTray -Name Dwm -MemberDefinition '[DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(System.IntPtr h, int a, ref int v, int s);'
+
+. Initialize-Panel
 
 function Place-Form {
   $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
@@ -1826,8 +2162,8 @@ $tray.Visible = $true
 function Update-Tray($s) {
   Set-ControlValue $miNow Enabled (!$s.Busy -and $s.State -ne 'running')
   Set-ControlValue $miUpdate Text ($(if ($update.phase -in 'prepare','start') { $W.Updating } else { $W.UpdateNow }) -f $update.offer)
-  Set-ControlValue $miUpdate Enabled (!$update.phase)
-  $miUpdate.Visible = [bool]$update.offer
+  Set-ControlValue $miUpdate Enabled (!$Demo -and !$update.phase)
+  $miUpdate.Visible = !$Demo -and [bool]$update.offer
   switch ($s.State) {
     'cleanup' { $t = $W.Cleanup }
     'starting' { $t = $W.Starting }
@@ -1847,12 +2183,8 @@ function Update-Tray($s) {
     $t += $Dot + ($W.Skipped -f $s.Skipped)
   }
   if ($s.Stopping) { $t = $W.Stopping }
-  if ($t.Length -gt 63) { $t = $t.Substring(0, 63) }
-  Set-ControlValue $tray Text ($t)
-  if ($s.SkipAttention) { Set-ControlValue $tray Icon $Icons.warn }
-  elseif ($s.State -eq 'ok') { Set-ControlValue $tray Icon ($Icons.ok) }
-  elseif ($s.State -eq 'failed' -or $s.State -eq 'old' -or $s.State -eq 'full' -or $s.State -eq 'unfinished' -or $s.State -eq 'check') { Set-ControlValue $tray Icon ($Icons.warn) }
-  elseif ($s.State -ne 'running') { Set-ControlValue $tray Icon ($Icons.none) }
+  Set-ControlValue $tray Text (Format-TrayTip $t)
+  Set-ControlValue $tray Icon $Icons[(Get-TrayFrame $s $script:frame)]
 }
 function Complete-Request {
   $script:requestPending = $false
@@ -1901,7 +2233,7 @@ function Start-Backup {
 
 $btn.Add_Click({ if ($script:status.State -eq 'running') { Stop-Backup } else { Start-Backup } })
 $miNow.Add_Click({ Start-Backup })
-$miUpdate.Add_Click({ try { Request-Update } catch { Write-Err "Update: $_" } })
+$miUpdate.Add_Click($updateClick)
 function Exit-Tray { $tray.Visible = $false; $tray.Dispose(); [System.Windows.Forms.Application]::Exit() }
 function Suspend-Tray { $form.Hide(); $tray.Visible = $false; $script:mutex.ReleaseMutex() }
 function Resume-Tray {
@@ -1941,7 +2273,12 @@ $timer.Interval = 150
 $timer.Add_Tick({
   try {
     if ($script:requestPending) { return }
+    $wasReady = Test-UpdateReady
     Step-Update
+    if ($wasReady -ne (Test-UpdateReady)) {
+      Update-Tray $script:status
+      if ($form.Visible) { Update-Form $script:status }
+    }
     if ($update.phase -eq 'start') { return }
     $script:tick++
     if ($script:tick % 13 -eq 1 -or -not $script:status) {
@@ -1949,16 +2286,25 @@ $timer.Add_Tick({
       $s = $script:status
       Update-Tray $s
       Notify $s
-      if (!$Demo) { Show-Update $s }
+      if (!$Demo) {
+        $wasReady = Test-UpdateReady
+        Show-Update $s
+        if ($wasReady -ne (Test-UpdateReady)) { Update-Tray $s }
+      }
       if ($form.Visible) { Update-Form $s }
     }
     if ($script:status.State -eq 'running') {
-      $script:frame = ($script:frame + 1) % $Spin.Count
-      $tray.Icon = $Spin[$script:frame]
+      $script:frame = ($script:frame + 1) % $BigSpin.Count
+      $tray.Icon = $Icons[(Get-TrayFrame $script:status $script:frame)]
       if ($form.Visible) { $pic.Image = $BigSpin[$script:frame] }
     }
   } catch { Write-Err $_.Exception.Message }
 })
 $timer.Start()
 
-[System.Windows.Forms.Application]::Run((New-Object System.Windows.Forms.ApplicationContext))
+try { [System.Windows.Forms.Application]::Run((New-Object System.Windows.Forms.ApplicationContext)) }
+finally {
+  foreach ($image in $Icons.Values) { $image.Dispose() }
+  foreach ($image in $Big.Values) { $image.Dispose() }
+  foreach ($image in $BigSpin) { $image.Dispose() }
+}

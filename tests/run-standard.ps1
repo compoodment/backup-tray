@@ -26,8 +26,9 @@ try {
   }
   $packages = "$stage\Microsoft\WinGet\Packages"
   [void][IO.Directory]::CreateDirectory($packages)
-  Copy-Item "$env:RUNNER_TEMP\rclone\rclone-v1.70.3-windows-amd64\rclone.exe" $packages
-  Copy-Item "$env:RUNNER_TEMP\restic\restic_0.18.0_windows_amd64.exe" "$packages\restic.exe"
+  Copy-Item "$env:RUNNER_TEMP\rclone\rclone-v1.76.1-windows-amd64\rclone.exe" $packages
+  Copy-Item "$env:RUNNER_TEMP\restic\restic_0.20.0_windows_amd64.exe" "$packages\restic.exe"
+  Copy-Item "$env:RUNNER_TEMP\restic-snapshot\restic_0.19.1_windows_amd64.exe" "$stage\restic-snapshot.exe"
   Copy-Item "$env:RUNNER_TEMP\previous" $stage -Recurse
   # Stage only release inputs and the test, without checkout credentials.
   $files = git ls-files -- src examples README.md CHANGELOG.md LICENSE

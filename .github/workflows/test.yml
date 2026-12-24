@@ -27,9 +27,11 @@ jobs:
             if ((Get-FileHash "$folder.zip" -Algorithm SHA256).Hash -ne $hash) { throw "Wrong SHA256 for $name" }
             Expand-Archive "$folder.zip" $folder
           }
-          Expand-Verified https://github.com/restic/restic/releases/download/v0.18.0/restic_0.18.0_windows_amd64.zip c90cfcd577fe3d60d2529021e76bd5637bdcd19d7fa84840a40fcbbf995902de restic
-          Expand-Verified https://downloads.rclone.org/v1.70.3/rclone-v1.70.3-windows-amd64.zip 1c75923b4d3f0b3d1faf16447a442b5aaed0cfc32997b3381eb96fd087603a30 rclone
-          Expand-Verified https://github.com/compoodment/backup-tray/releases/download/v1.1.0/backup-tray-1.1.0.zip a1f28a076a4701561928247449729fd73ebaeb6f54b12e6174398110b02f878c previous
+          # Copy mode uses the newest restic and rclone, snapshot mode the restic installed beside the data.
+          Expand-Verified https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_windows_amd64.zip bba9061c3dce081701ab353ec8cb73a78be73b71a538aad560f2d1067602b7fe restic
+          Expand-Verified https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_windows_amd64.zip da948ad707ed690426473aaba2046cd61f8f90f6f0e7dab6be0d5796531de67d restic-snapshot
+          Expand-Verified https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-windows-amd64.zip dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8 rclone
+          Expand-Verified https://github.com/compoodment/backup-tray/releases/download/v1.1.1/backup-tray-1.1.1.zip aec5f04338e60fcb7da65dff0b7366f550e3e03479a96d3d1b037122f50309e1 previous
       - name: End-to-end tests
         run: |
           powershell.exe -NoProfile -File .\tests\run-standard.ps1 -IKnowThisIsATestPc

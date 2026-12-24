@@ -104,7 +104,10 @@ function Scenario($label,$test,[switch]$Snapshot,[switch]$EmptyPassword,[switch]
     foreach ($dir in $local,$online,$data,$store) { [void][IO.Directory]::CreateDirectory($dir) }
     $restic = "$packages\restic.exe"
     # Snapshot-only installations require their own restic beside the data.
-    if ($Snapshot) { Copy-Item $restic $data }
+    if ($Snapshot) {
+      $restic = "$data\restic.exe"
+      Copy-Item "$tree\restic-snapshot.exe" $restic
+    }
     Put "$local\one" 'first'
     Put "$local\two" 'second'
     Put "$online\stable" 'original'

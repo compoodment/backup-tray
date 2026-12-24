@@ -155,7 +155,12 @@ function Save-Text($path, [string]$value) {
 }
 function Read-Text($path,[switch]$Raw) {
   if (Test-Path -LiteralPath $path -ErrorAction Stop) {
-    $stream = [IO.File]::Open($path,'Open','Read','ReadWrite, Delete')
+    # While Windows swaps a file in Save-Text, it is missing or locked for a moment.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+      try { $stream = [IO.File]::Open($path,'Open','Read','ReadWrite, Delete'); break }
+      catch [IO.IOException] { if ($clock.ElapsedMilliseconds -gt 250) { throw }; Start-Sleep -Milliseconds 10 }
+    }
     try {
       $reader = [IO.StreamReader]::new($stream,$utf8)
       if ($Raw) { return $reader.ReadToEnd() }
