@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1
+
+* Retry weekly checks without files that changed, appeared or disappeared
+  after copying. Other differences and read errors still fail the run.
+
 ## 1.1.0
 
 * Take over an existing copy using source dates and destination sizes.

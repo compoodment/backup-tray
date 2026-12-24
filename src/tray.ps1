@@ -548,27 +548,118 @@ if ($SelfTest) {
       $_ -like '*access denied*' -and $state.line -like '*access denied*'
     }
   }
-  Test-Case 'confirmed differences remain visible when verification also fails' {
-    function Read-Text($path) { if ($path -like '*.differences') { 'changed.txt' } }
-    function Save-Text($path,$value) { if ($path -like '*check.json') { $state.check = $value | ConvertFrom-Json } }
+  function Invoke-TestCheck($scenario,$state) {
+    $job = @{name='online';src='online:';dst='target:';filter=@('--exclude','skip')}
+    $config = @{copy=@{check='full'}}
+    if ($scenario -like 'sample*') { $config.copy.check = 'sample' }
+    $now = Get-Date; $run = @{result=@{}}
+    $storage = @{inventory='[{"Path":"edited","Size":4,"Hashes":{"md5":"old"}},
+                            {"Path":"stable","Size":4,"ModTime":"yesterday"}]'}
+    $listing = '[{"Path":"edited","Size":4,"Hashes":{"md5":"new"}},
+                 {"Path":"stable","Size":4,"ModTime":"yesterday"},
+                 {"Path":"folder/new [1]{a}*?\\ file","Size":1}]'
+    $state.calls = 0
     function Set-Phase {}
-    function Invoke-Tool { $script:code = 1 }
-    $state = @{}; $run = @{result=@{}}; $now = Get-Date
-    try { Invoke-WeeklyCheck @{src='online:';dst='target:';filter=@()}; return $false } catch {
-      $state.check.result -eq 'DIFFERENCES' -and $run.result.reason -eq 'differences'
+    function Log($message) { $state.log += @($message) }
+    function Read-Text($path) { $storage[$path] }
+    function Save-Text($path,$value) {
+      $storage[$path] = $value
+      if ($path -like '*check.json') { $state.check = $value | ConvertFrom-Json }
     }
+    function Invoke-Tool($exe,$argv,[switch]$Capture) {
+      $script:code = 0
+      if ($Capture) {
+        if ($argv[0] -ne 'lsjson' -or $argv[1] -ne 'online:' -or '--exclude' -notin $argv) { throw 'Wrong listing' }
+        if ('--hash' -notin $argv) {
+          if ($scenario -eq 'sample empty') { return '[{"Path":"edited","Size":4}]' }
+          return '[{"Path":"edited","Size":4},{"Path":"stable","Size":4}]'
+        }
+        if ($scenario -eq 'listing failure') { $script:code = 1 }
+        return $listing
+      }
+      if ('--size-only' -in $argv) {
+        if ($scenario -eq 'sample sizes') {
+          if (!$state.sizes) {
+            $storage["$report.missing"] = 'edited'
+            $script:code = 1
+          } elseif ($argv[-2] -eq '--exclude-from') { $state.excluded = $storage[$argv[-1]] }
+        }
+        $state.sizes = $true
+        return
+      }
+      $state.calls++
+      if ('--download' -notin $argv) { throw 'Expected download' }
+      if ($scenario -like 'sample*') {
+        if ('--exclude' -in $argv -or $argv[-2] -ne '--files-from-raw') { throw 'Wrong sample arguments' }
+        $state.sample = $storage[$argv[-1]]
+        if ($scenario -eq 'sample sizes') { return }
+      }
+      if ($state.calls -gt 1) {
+        if ($argv[-2] -eq '--exclude-from') { $state.patterns = $storage[$argv[-1]] -split "`n" }
+        if ($scenario -eq 'retry read error') { $script:code = 1; return }
+        if ($scenario -ne 'busy') { return }
+      }
+      $script:code = 1
+      if ($scenario -eq 'read error') { return }
+      if ($scenario -eq 'busy') { $storage["$report.missing"] = "new$($state.calls)"; return }
+      $storage["$report.differences"] = 'edited'
+      if ($scenario -eq 'full') { $storage["$report.missing"] = 'folder/new [1]{a}*?\ file' }
+      if ($scenario -eq 'mixed') {
+        $storage["$report.missing"] = 'stable'
+        $storage["$report.errors"] = 'unreadable'
+      }
+    }
+    try { Invoke-WeeklyCheck $job 'inventory' }
+    catch { $state.failure = "$_"; $state.reason = $run.result.reason }
+  }
+  Test-Case 'weekly check retries with only the changed and new paths excluded literally' {
+    $state = @{}
+    Invoke-TestCheck 'full' $state
+    !$state.failure -and $state.calls -eq 2 -and $state.check.result -eq 'OK' -and
+      $state.check.lateFiles -eq 2 -and $state.log.Count -eq 1 -and $state.patterns.Count -eq 2 -and
+      '/edited' -cin $state.patterns -and '/folder/new \[1\]\{a\}\*\?\\ file' -cin $state.patterns
+  }
+  Test-Case 'confirmed differences take priority over late files and read errors' {
+    $state = @{}
+    Invoke-TestCheck 'mixed' $state
+    $state.failure -like '*verification failed*DIFFERENCES' -and $state.reason -eq 'differences' -and
+      $state.check.result -eq 'DIFFERENCES' -and $state.check.lateFiles -eq 1 -and $state.calls -eq 1
+  }
+  Test-Case 'read errors, failed listings and four changing rounds remain unchecked' {
+    foreach ($scenario in 'read error','retry read error','listing failure','busy') {
+      $state = @{}
+      Invoke-TestCheck $scenario $state
+      if (!$state.failure -or $state.check.result -ne 'NOT CHECKED' -or $state.reason) { return $false }
+      if ($scenario -eq 'busy' -and ($state.calls -ne 4 -or $state.check.lateFiles -ne 4)) { return $false }
+      if ($scenario -eq 'retry read error' -and $state.calls -ne 2) { return $false }
+    }
+    $true
+  }
+  Test-Case 'sample omits files already deferred during the size check' {
+    $state = @{}
+    Invoke-TestCheck 'sample sizes' $state
+    !$state.failure -and $state.excluded -ceq '/edited' -and $state.sample -ceq 'stable' -and $state.check.lateFiles -eq 1
+  }
+  Test-Case 'sample retries the remaining file and skips an empty retry' {
+    $state = @{}
+    Invoke-TestCheck 'sample' $state
+    if ($state.failure -or !$state.sizes -or $state.calls -ne 2 -or $state.sample -cne 'stable' -or
+        $state.check.sampleFiles -ne 1 -or $state.check.lateFiles -ne 1) { return $false }
+    $state = @{}
+    Invoke-TestCheck 'sample empty' $state
+    !$state.failure -and $state.calls -eq 1 -and $state.check.sampleFiles -eq 0 -and $state.check.result -eq 'OK'
   }
   Test-Case 'weekly online check reads contents and retries failures' {
-    function Read-Text { $state.saved }
+    function Read-Text($path) { if ($path -like '*check.json') { $state.saved } }
     function Save-Text($path,$value) { $state.saved = $value }
     function Set-Phase {}
     function Invoke-Tool($exe,$argv) { $state.calls++; $state.command = $argv -join ' '; $script:code = $result }
     $state = @{calls=0}; $now = Get-Date; $result = 1
     $job = @{src='online:';dst='target:';filter=@('--exclude','skip')}
-    try { Invoke-WeeklyCheck $job; return $false } catch { if ($_ -notlike '*verification failed*') { throw } }
+    try { Invoke-WeeklyCheck $job 'inventory'; return $false } catch { if ($_ -notlike '*verification failed*') { throw } }
     $result = 0
-    Invoke-WeeklyCheck $job
-    Invoke-WeeklyCheck $job
+    Invoke-WeeklyCheck $job 'inventory'
+    Invoke-WeeklyCheck $job 'inventory'
     $state.calls -eq 2 -and $state.command -like 'check online: target: --one-way --download *--exclude skip'
   }
   Test-Case 'adoption retries only uncertain paths and saves inventory after both passes' {
@@ -622,10 +713,13 @@ if ($SelfTest) {
     $config = @{copy=@{check='sample';checkSampleBytes=4}}
     $state = @{}; $run = @{result=@{}}; $now = Get-Date
     function Set-Phase {}
-    function Read-Text($path) { if ($path -like '*.differences') { $state.difference } }
+    function Read-Text($path) {
+      if ($path -eq 'inventory') { return '[{"Path":"changed","Size":4}]' }
+      if ($path -like '*.differences') { $state.difference }
+    }
     function Save-Text($path,$value) {
       if ($path -like '*.sample') { $state.sample = $value }
-      else { $state.saved = $value | ConvertFrom-Json }
+      elseif ($path -like '*check.json') { $state.saved = $value | ConvertFrom-Json }
     }
     function Invoke-Tool($exe,$argv,[switch]$Capture) {
       $script:code = 0
@@ -637,7 +731,7 @@ if ($SelfTest) {
         $script:code = 1
       }
     }
-    try { Invoke-WeeklyCheck @{src='a:';dst='b:';filter=@('--exclude','skip')}; return $false }
+    try { Invoke-WeeklyCheck @{src='a:';dst='b:';filter=@('--exclude','skip')} 'inventory'; return $false }
     catch { $state.difference -eq 'changed' -and $state.saved.kind -eq 'sample' -and $state.saved.result -eq 'DIFFERENCES' }
   }
   Test-Case 'passwordless repository refuses a password file' {
@@ -751,8 +845,13 @@ if ($SelfTest) {
     ($seen -join ',') -eq 'a,online:,a,local'
   }
   Test-Case 'copy archives replacements, snapshots local folders and verifies success' {
-    function Invoke-WeeklyCheck {}
-    function Invoke-ContentCopy($job,$options) { Invoke-Tool $rc $options }
+    function Invoke-WeeklyCheck($job,$inventory) {
+      if (!$inventory -or $inventory -ne $run.onlineInventory) { throw 'Wrong online inventory' }
+    }
+    function Invoke-ContentCopy($job,$options,$inventory) {
+      if (!$job.local) { $run.onlineInventory = $inventory }
+      Invoke-Tool $rc $options
+    }
     function Initialize-Cloud {}
     function Get-ProfileFolders($name) { @{name=$name; path=$name} }
     function Set-Phase($phase) { $run.phase = $phase }

@@ -112,10 +112,15 @@ function Get-DestinationSizes($job) {
   return $sizes
 }
 
-function Get-SourceFingerprint($item) {
+function Get-SourceHash($item) {
   if ($item.Hashes -and ($item.Hashes.PSObject.Properties.Value -join '')) {
     return ($item.Hashes | ConvertTo-Json -Compress)
   }
+}
+
+function Get-SourceFingerprint($item) {
+  $hash = Get-SourceHash $item
+  if ($hash) { return $hash }
   if ($config.copy.adoptExisting -and $item.ModTime) { return "$($item.Size)|$($item.ModTime)" }
 }
 
@@ -191,17 +196,18 @@ function Invoke-CopyBackup {
                  '--use-json-log','--stats','2s','--log-level','INFO')
     $identity = [Text.Encoding]::UTF8.GetBytes("$($job.src)|$($job.dst)")
     $id = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($identity))
-    Invoke-ContentCopy $job $options "$dir\state\$id.json"
+    $inventory = "$dir\state\$id.json"
+    Invoke-ContentCopy $job $options $inventory
     $run.result[$kind] = $code
     if ($code -ne 0) { throw "Copy failed for $($job.name) ($code)" }
-    if ($job.local) { $paths += $job.src } else { $online = $job }
+    if ($job.local) { $paths += $job.src } else { $online = $job; $onlineInventory = $inventory }
   }
   if (!$paths.Count) { throw 'No included paths available' }
   Set-Phase 'snapshot'
   $arguments = @('backup','--json','--host',$deviceTag,'--exclude-caches') + $repositoryOptions + @('--') + $paths
   if (!(Invoke-SnapshotSet 'restic' $restic $arguments)) { throw "Snapshot failed ($code)" }
   if ($run.result.summaries -ne 1) { throw 'Missing backup summary' }
-  Invoke-WeeklyCheck $online
+  Invoke-WeeklyCheck $online $onlineInventory
 
   try {
     $options = @('size',$boxRoot,'--json')
@@ -311,7 +317,27 @@ function Select-CheckFiles($job) {
   }
 }
 
-function Invoke-WeeklyCheck($job) {
+function Get-CheckIndex($json) {
+  if (!$json -or $json -notmatch '^\s*\[') { throw 'Invalid source inventory' }
+  $index = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+  foreach ($item in ($json | ConvertFrom-Json)) {
+    Confirm-ListingItem $item
+    $index.Add($item.Path,$item)
+  }
+  return $index
+}
+
+function Test-LateFile($before,$current) {
+  if (!$before -or !$current) { return $true }
+  $oldHash = Get-SourceHash $before
+  $newHash = Get-SourceHash $current
+  if ($oldHash -and $newHash) {
+    return $oldHash -cne $newHash
+  }
+  return $before.Size -ne $current.Size -or ($before.ModTime -and $current.ModTime -and $before.ModTime -cne $current.ModTime)
+}
+
+function Invoke-WeeklyCheck($job,$inventory) {
   $path = "$dir\$logsName\$checkName"
   $saved = Read-Text $path
   $last = if ($saved) { $saved | ConvertFrom-Json }
@@ -321,37 +347,72 @@ function Invoke-WeeklyCheck($job) {
   Set-Phase 'verify'
   $report = "$dir\$logsName\$stamp"
   $options = @('check',$job.src,$job.dst,'--one-way')
-  $reportOptions = @('--use-json-log','--stats','2s','--log-level','INFO',
+  $reportOptions = @('--use-json-log','--stats','2s','--log-level','INFO','--error',"$report.errors",
                      '--differ',"$report.differences",'--missing-on-dst',"$report.missing")
   $reportOptions += @(Get-CopyLimits)
-  $download = $options + @('--download') + $reportOptions
   $check = @{kind=$kind; when=$now.ToString('o'); result='NOT CHECKED'; source=$job.src; destination=$job.dst}
-  if ($kind -eq 'sample') {
-    Invoke-Tool $rc ($options + @('--size-only') + $reportOptions + $job.filter)
-    if ($code -eq 0) {
-      try { $sample = @(Select-CheckFiles $job) }
-      catch {
-        Save-Text $path ($check | ConvertTo-Json -Compress)
-        throw
-      }
-      $check.sampleFiles = $sample.Count
-      if ($sample.Count) {
-        Save-Text "$report.sample" ($sample -join "`n")
-        Invoke-Tool $rc ($download + @('--files-from-raw',"$report.sample"))
+  $late = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $copied = $null
+  $steps = if ($kind -eq 'sample') { 'sizes','sample' } else { 'full' }
+  try {
+    foreach ($step in $steps) {
+      $mode = if ($step -eq 'sizes') { '--size-only' } else { '--download' }
+      if ($step -eq 'sample') { $sample = @(Select-CheckFiles $job) }
+      for ($round = 0; $round -le 3; $round++) {
+        $command = $options + $mode + $reportOptions
+        if ($step -eq 'sample') {
+          $sample = @($sample | Where-Object { !$late.Contains($_) })
+          $check.sampleFiles = $sample.Count
+          Save-Text "$report.sample" ($sample -join "`n")
+          if (!$sample.Count) { break }
+          $command += '--files-from-raw',"$report.sample"
+        } else {
+          $command += $job.filter
+          if ($late.Count) {
+            $patterns = foreach ($name in $late) {
+              # rclone trims filter lines. A final space must be inside a character class.
+              $literal = $name -replace '([\\*?\[\]{}])','\$1'
+              '/' + ($literal -replace '(\s)$','[$1]')
+            }
+            Save-Text "$report.exclude" ($patterns -join "`n")
+            $command += '--exclude-from',"$report.exclude"
+          }
+        }
+        foreach ($suffix in 'differences','missing','errors') { Save-Text "$report.$suffix" '' }
+        Invoke-Tool $rc $command
+        $exitCode = $code
+        $reported = @(foreach ($suffix in 'differences','missing') {
+          foreach ($line in ((Read-Text "$report.$suffix" -Raw) -split '\r?\n')) {
+            if ($line) { $line }
+          }
+        })
+        $errors = Read-Text "$report.errors" -Raw
+        if (!$reported.Count -and !$errors -and $exitCode -eq 0) { break }
+        if ($reported.Count) {
+          if ($null -eq $copied) { $copied = Get-CheckIndex (Read-Text $inventory) }
+          $list = @('lsjson',$job.src,'--recursive','--files-only','--hash') + $job.filter
+          $json = (Invoke-Tool $rc $list -Capture) -join "`n"
+          if ($code -ne 0) { throw "Listing hashes failed for $($job.name) ($code)" }
+          $current = Get-CheckIndex $json
+          $previousCount = $late.Count
+          foreach ($name in $reported) {
+            if (Test-LateFile $copied[$name] $current[$name]) { [void]$late.Add($name) }
+            else {
+              $check.result = 'DIFFERENCES'
+              $run.result.reason = 'differences'
+            }
+          }
+          if (!$errors -and $check.result -ne 'DIFFERENCES' -and $round -lt 3 -and $late.Count -gt $previousCount) { continue }
+        }
+        throw "Online verification failed ($exitCode): $($check.result)"
       }
     }
-  } else { Invoke-Tool $rc ($download + $job.filter) }
-  $result = 'OK'
-  if ($code -ne 0) {
-    $result = 'NOT CHECKED'
-    if ((Read-Text "$report.differences") -or (Read-Text "$report.missing")) {
-      $result = 'DIFFERENCES'
-      $run.result.reason = 'differences'
-    }
+    $check.result = 'OK'
+  } finally {
+    $check.lateFiles = $late.Count
+    Save-Text $path ($check | ConvertTo-Json -Compress)
+    if ($late.Count) { Log "Weekly check: $($late.Count) source files changed after copying" }
   }
-  $check.result = $result
-  Save-Text $path ($check | ConvertTo-Json -Compress)
-  if ($code -ne 0) { throw "Online verification failed ($code): $result" }
 }
 
 # Snapshots older than the cut, but never one of the newest few of its own set (host and tags).

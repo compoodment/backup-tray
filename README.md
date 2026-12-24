@@ -232,6 +232,9 @@ path and size, then compares a random selection of whole files byte for
 byte. `copy.checkSampleBytes` is a positive integer, default 5000000000
 bytes per side. Larger files get only the size check. If none fit, only
 paths and sizes are checked. See `kind` in `logs\check.json`.
+If a reported file changed, appeared or disappeared after copying, the app
+rechecks the remaining files and records the count of late files in
+`logs\check.json` as `lateFiles`. The next backup picks up new and changed files.
 Both checks ignore destination-only files. A failed check fails the run and retries
 on the next attempt. Confirmed differences take priority over read errors.
 See the run’s `.differences` and `.missing` files in `logs`.

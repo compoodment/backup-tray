@@ -153,11 +153,12 @@ function Save-Text($path, [string]$value) {
   if ([IO.File]::Exists($path)) { [IO.File]::Replace($temp,$path,[System.Management.Automation.Language.NullString]::Value) }
   else { [IO.File]::Move($temp,$path) }
 }
-function Read-Text($path) {
+function Read-Text($path,[switch]$Raw) {
   if (Test-Path -LiteralPath $path -ErrorAction Stop) {
     $stream = [IO.File]::Open($path,'Open','Read','ReadWrite, Delete')
     try {
       $reader = [IO.StreamReader]::new($stream,$utf8)
+      if ($Raw) { return $reader.ReadToEnd() }
       return $reader.ReadToEnd().Trim()
     } finally { $stream.Dispose() }
   }
