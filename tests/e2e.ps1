@@ -28,7 +28,12 @@ function Require($ok,$why) { if (!$ok) { throw $why } }
 function Put($path,$value) { [IO.File]::WriteAllText($path,$value) }
 function Read-Json($path) {
   # Let the backup replace status.json even while polling it.
-  $stream = [IO.File]::Open($path,'Open','Read','ReadWrite, Delete')
+  # While Windows swaps the file, it is missing or locked for a moment.
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  while ($true) {
+    try { $stream = [IO.File]::Open($path,'Open','Read','ReadWrite, Delete'); break }
+    catch [IO.IOException] { if ($clock.ElapsedMilliseconds -gt 2000) { throw }; Start-Sleep -Milliseconds 10 }
+  }
   try { [IO.StreamReader]::new($stream).ReadToEnd() | ConvertFrom-Json }
   finally { $stream.Dispose() }
 }
