@@ -63,7 +63,14 @@ and does not run a backup or verify access to storage.
    executable for each under that account's WinGet Packages folder. Configure
    both remotes with `rclone config`. For SFTP configure noninteractive SSH
    access and verify the host key before scheduling a run.
-3. Save the restic passphrase in `password.txt` in the data directory and
+3. For an existing repository with an empty password, set top-level
+   `"noPassword": true`, leave `password.txt` absent and skip the
+   `RESTIC_PASSWORD_FILE` assignment below. In a fresh shell add
+   `--insecure-no-password` to each restic repository command, including
+   restores and WSL commands. Anyone with repository access can read
+   these backups. The app refuses this option if the file exists.
+
+   Otherwise save the restic passphrase in `password.txt` in the data directory and
    store a recovery copy separately. The app uses the file by reference.
    Run the following in PowerShell from the project root. For a **new**
    repository only, run `& $restic init` after these assignments. For an
@@ -111,6 +118,16 @@ the repository can use environment variables such as `%USERPROFILE%`.
 | `schedule.intervalHours` | Use instead of daily hours. Wait this many hours from the start of the last successful run. Failures retry at the next eligible trigger. |
 | `updates` | `repository` is the GitHub `owner/name` that releases come from. Set `check` to false, or leave `updates` out, to switch update checks off. |
 | `notifications` | `overdueDays` sets the age warning. `reminders` enables one overdue notification per day. `storagePercent` sets the tray warning for a known capacity. |
+
+While a backup runs, Windows keeps the PC and display awake. The app
+releases both requests on success, stop or failure. Power settings stay unchanged.
+
+A restic snapshot with only locked files skipped counts as done, including
+for scheduling and retention. The tray shows the count and warns when the
+same file has been skipped for seven days. See `skipped` in
+`logs\status.json` for the set, path and first skip time. A successful
+run clears files it could read. Other read errors and unexplained restic
+exit codes still fail the run. Rclone errors still fail their copy step.
 
 Only a sharing violation skips a busy run. Other lock errors fail the task
 and are recorded in `logs\lock-errors.log` when writable.
@@ -172,11 +189,48 @@ one local folder must exist. Keep `-original` destinations for redirected
 folders distinct from other source names. After the copies and snapshot succeed the app
 uploads and checks a completion record in `status/last-run.txt`.
 
-Each run compares source hashes with the previous copy. The first run and
-files without hashes require a full transfer, which can increase version
-storage. Once a week, starting with the first run, the app downloads and
-compares current online files against their copies under the backup lock.
-It ignores destination-only files. A failed check fails the run and retries
+By default each job compares source hashes with its saved inventory.
+The first run and files without hashes require a full transfer.
+
+To take over a trusted existing copy, set these fields inside `copy`.
+Replace the example time with the last successful run of the previous
+script **minus one day**. The app uses that time as written.
+
+```json
+{
+  "adoptExisting": true,
+  "adoptedAt": "2026-12-20T13:00:00+01:00",
+  "check": "sample"
+}
+```
+
+Adoption defaults to off. Each job without inventory needs a readable,
+nonempty destination listing. It copies missing files, different sizes and
+anything modified after the cutoff, keeping replacements in `versions`.
+Older files of equal path and size are trusted without comparing contents.
+After interruption the app lists again and retries uncertain transfers.
+
+Windows can move Documents, Desktop and Pictures, for example into OneDrive.
+The app follows them. Set `copy.followMovedFolders` to `false` if the moved
+folders are in the online source already: then it copies only the folders
+in the profile itself.
+
+Keep the state directory. With adoption enabled, files without a source
+hash use source size and modification time on later runs. Equal-size
+edits with unchanged dates can go undetected.
+
+Set `copy.transfers` and `copy.checkers` to positive integers (defaults 2
+and 4). Copies and checks use a five-minute timeout, three attempts and
+ten low-level retries.
+
+Once a week, starting with the first run, the app checks current online
+files under the backup lock. With `copy.check` set to `"full"` (default) it
+downloads and compares all of them. With `"sample"` it checks every source
+path and size, then compares a random selection of whole files byte for
+byte. `copy.checkSampleBytes` is a positive integer, default 5000000000
+bytes per side. Larger files get only the size check. If none fit, only
+paths and sizes are checked. See `kind` in `logs\check.json`.
+Both checks ignore destination-only files. A failed check fails the run and retries
 on the next attempt. Confirmed differences take priority over read errors.
 See the run’s `.differences` and `.missing` files in `logs`.
 
@@ -279,7 +333,8 @@ date, host and tags. Restore into an empty directory outside your sources.
 
 Replace the angle-bracket placeholders before running. For WSL restore
 inside Linux with the Linux restic executable, the same repository and the
-mounted password file to preserve permissions. For ordinary copies use
+mounted password file (or the empty-password option) to preserve permissions.
+For ordinary copies use
 `rclone copy "destination:online" "<empty restore directory>"` with your
 configured remote and folder, or select a specific directory under
 `versions` for a replaced file. Open restored files and verify them before

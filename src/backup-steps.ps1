@@ -1,3 +1,124 @@
+function Get-RepositoryOptions {
+  if ($config.noPassword) {
+    if (Test-Path -LiteralPath "$base\password.txt" -ErrorAction Stop) {
+      $run.result.reason = 'passwordFile'
+      if ($dutch) { throw 'Gebruik noPassword niet samen met password.txt' }
+      throw 'Cannot use noPassword with password.txt'
+    }
+    '--insecure-no-password'
+  }
+}
+
+function Set-Awake([uint32]$flags) {
+  if (!('BackupTray.Power' -as [type])) {
+    Add-Type -Namespace BackupTray -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);'
+  }
+  if (![BackupTray.Power]::SetThreadExecutionState($flags)) { throw 'SetThreadExecutionState failed' }
+}
+
+function Invoke-AwakeBackup {
+  # ES_CONTINUOUS, ES_SYSTEM_REQUIRED and ES_DISPLAY_REQUIRED.
+  Set-Awake 2147483651
+  try {
+    if ($isCloud) { Invoke-CopyBackup } else { Invoke-SnapshotBackup }
+  } finally { Set-Awake 2147483648 }
+}
+
+# PowerShell wraps JSON on stderr in ErrorRecords. Read both streams as text.
+function Read-SnapshotLine([string]$line) {
+  $line = $line.TrimStart([char]0xFEFF).Trim()
+  if (!$line) { return }
+  if (!$line.StartsWith('{')) { $diagnostics.unknown = $true; return }
+  $eventData = $line | ConvertFrom-Json
+  switch ($eventData.message_type) {
+    'summary' {
+      $run.result.new += [long]$eventData.files_new
+      $run.result.changed += [long]$eventData.files_changed
+      $run.result.summaries++
+    }
+    'status' {
+      if ($eventData.error_count -gt $diagnostics.countSeen) { $diagnostics.countSeen = $eventData.error_count }
+    }
+    'exit_error' {
+      if (!$run.result.reason) { $run.result.reason = Get-FailureKind $eventData.message }
+      if ($eventData.code -ne 3) { $diagnostics.unknown = $true }
+    }
+    'error' {
+      $message = $eventData.error.message
+      $locked = '(?:^|: )(?:the process cannot access the file because (?:it is being used by another process|another process has locked a portion of the file)|het proces (?:heeft geen toegang tot|kan geen toegang krijgen tot) het bestand omdat (?:het bestand |dit )?door een ander proces wordt gebruikt|sharing violation|lock violation|file is (?:locked|in use)|device or resource busy|text file busy)\.?\z'
+      if ($eventData.during -ne 'archival' -or [string]::IsNullOrWhiteSpace($eventData.item) -or
+          $eventData.item -match '[/\\]$' -or $message -match 'readdir|read directory|access (is )?denied|permission denied' -or
+          $message -notmatch $locked) {
+        $diagnostics.unknown = $true
+      } else { $diagnostics.files.Add($eventData.item) }
+    }
+    default { $diagnostics.unknown = $true }
+  }
+}
+
+function Test-SkippedFile($set,$path) {
+  # An archival error can also refer to a directory. Require a file on
+  # the same system where restic reported the error.
+  if ($set -ne 'wsl') {
+    if ($path -match '^/([a-z])/(.*)$') { $path = "$($Matches[1]):\$($Matches[2])" }
+    return (Test-Path -LiteralPath $path -PathType Leaf -ErrorAction Stop)
+  }
+  $savedCode = $code
+  try {
+    Invoke-Tool $wsl ($linux + @('test','-f',$path))
+    return $code -eq 0
+  } finally { $script:code = $savedCode }
+}
+
+function Invoke-SnapshotSet($set,$exe,$arguments) {
+  $diagnostics = @{files=[Collections.Generic.List[string]]::new(); unknown=$false; countSeen=0}
+  Invoke-Tool $exe $arguments -Summary
+  $run.result[$set] = $code
+  if ($code -eq 0) { return $true }
+  if ($code -ne 3 -or $diagnostics.unknown -or !$diagnostics.files.Count -or
+      $diagnostics.countSeen -gt $diagnostics.files.Count) { return $false }
+  foreach ($path in $diagnostics.files) {
+    if (!(Test-SkippedFile $set $path)) { return $false }
+    $since = $run.started
+    foreach ($old in $previous.skipped) {
+      if ($old.set -eq $set -and $old.path -ceq $path) { $since = $old.since; break }
+    }
+    $currentSkips["$set|$path"] = @{set=$set; path=$path; since=$since}
+  }
+  $run.result[$set + 'Skipped'] = $true
+  return $true
+}
+
+function Get-CopyLimits($copy = $config.copy) {
+  $transfers = if ($copy.transfers) { $copy.transfers } else { 2 }
+  $checkers = if ($copy.checkers) { $copy.checkers } else { 4 }
+  '--transfers',"$transfers",'--checkers',"$checkers",'--timeout','5m','--retries','3','--low-level-retries','10'
+}
+
+function Confirm-ListingItem($item) {
+  if ($item.Path -isnot [string] -or !$item.Path -or $item.Path -match '[\r\n]|^/|(^|/)\.\.?(/|$)' -or
+      ($item.Size -isnot [long] -and $item.Size -isnot [int]) -or $item.Size -lt 0) { throw 'Invalid inventory path or size' }
+}
+
+function Get-DestinationSizes($job) {
+  $json = (Invoke-Tool $rc @('lsjson',$job.dst,'--recursive','--files-only') -Capture) -join "`n"
+  if ($code -ne 0 -or $json -notmatch '^\s*\[') { throw "Destination listing failed for $($job.name) ($code)" }
+  $sizes = [Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
+  foreach ($item in ($json | ConvertFrom-Json)) {
+    Confirm-ListingItem $item
+    $sizes.Add($item.Path,$item.Size)
+  }
+  if (!$sizes.psbase.Count) { throw "Empty destination listing for $($job.name)" }
+  return $sizes
+}
+
+function Get-SourceFingerprint($item) {
+  if ($item.Hashes -and ($item.Hashes.PSObject.Properties.Value -join '')) {
+    return ($item.Hashes | ConvertTo-Json -Compress)
+  }
+  if ($config.copy.adoptExisting -and $item.ModTime) { return "$($item.Size)|$($item.ModTime)" }
+}
+
 # A remote without common hashes can silently compare only lengths. Remember
 # source hashes and force changed paths even when their dates did not move.
 function Invoke-ContentCopy($job,$options,$inventory) {
@@ -7,22 +128,40 @@ function Invoke-ContentCopy($job,$options,$inventory) {
   if ($code -ne 0 -or $json -notmatch '^\s*\[') { throw "Listing hashes failed for $($job.name) ($code)" }
   $old = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
   $prior = Read-Text $inventory
+  $options += @(Get-CopyLimits)
+  $adopting = $config.copy.adoptExisting -and (!$prior -or $prior -match '^\[\s*\]$')
+  $pending = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  if ($config.copy.adoptExisting) {
+    if ($adopting) {
+      $sizes = Get-DestinationSizes $job
+      $cutoff = [datetimeoffset]$config.copy.adoptedAt
+    }
+    $retry = Read-Text "$inventory.pending"
+    if ($retry) { foreach ($path in ($retry | ConvertFrom-Json)) { [void]$pending.Add($path) } }
+  }
   if ($prior) {
     foreach ($item in ($prior | ConvertFrom-Json)) {
-      $old.Add($item.Path,($item.Hashes | ConvertTo-Json -Compress))
+      $old.Add($item.Path,(Get-SourceFingerprint $item))
     }
   }
   $changed = [Collections.Generic.List[string]]::new()
   foreach ($item in ($json | ConvertFrom-Json)) {
-    if (!$item.Path -or $item.Path -match '[\r\n]') { throw 'Invalid inventory path' }
-    $hashes = $item.Hashes | ConvertTo-Json -Compress
-    if (!$item.Hashes -or !($item.Hashes.PSObject.Properties.Value -join '') -or $old[$item.Path] -cne $hashes) {
-      $changed.Add($item.Path)
+    if ($config.copy.adoptExisting) { Confirm-ListingItem $item }
+    elseif (!$item.Path -or $item.Path -match '[\r\n]') { throw 'Invalid inventory path' }
+    if ($adopting) {
+      if (!$item.ModTime) { throw "Missing source date for $($item.Path)" }
+      $different = !$sizes.ContainsKey($item.Path) -or $sizes[$item.Path] -ne $item.Size -or [datetimeoffset]$item.ModTime -gt $cutoff
+    } else {
+      $fingerprint = Get-SourceFingerprint $item
+      $different = !$fingerprint -or $old[$item.Path] -cne $fingerprint
     }
+    if ($different -or $pending.Contains($item.Path)) { $changed.Add($item.Path) }
   }
-  # Invalidate before any writes. A failed transfer followed by a source
-  # rollback must not appear unchanged on retry.
-  Save-Text $inventory '[]'
+  # A source rollback after an interrupted write must force another transfer.
+  # Keep the last good inventory (or its absence) intact during adoption.
+  if ($config.copy.adoptExisting) {
+    Save-Text "$inventory.pending" (ConvertTo-Json -InputObject $changed.ToArray() -Compress)
+  } else { Save-Text $inventory '[]' }
   if ($changed.Count) {
     $pathsFile = "$inventory.paths"
     Save-Text $pathsFile ($changed -join "`n")
@@ -31,8 +170,12 @@ function Invoke-ContentCopy($job,$options,$inventory) {
     if ($code -ne 0) { throw "Copy failed for $($job.name) ($code)" }
   }
   # Also restore missing files and create empty folders.
+  if ($config.copy.adoptExisting) { $options += '--size-only' }
   Invoke-Tool $rc ($options + $job.filter)
-  if ($code -eq 0) { Save-Text $inventory $json }
+  if ($code -eq 0) {
+    Save-Text $inventory $json
+    if ($config.copy.adoptExisting) { Save-Text "$inventory.pending" '[]' }
+  }
 }
 
 function Invoke-CopyBackup {
@@ -55,9 +198,8 @@ function Invoke-CopyBackup {
   }
   if (!$paths.Count) { throw 'No included paths available' }
   Set-Phase 'snapshot'
-  Invoke-Tool $restic (@('backup','--json','--host',$deviceTag,'--exclude-caches','--') + $paths) -Summary
-  $run.result.restic = $code
-  if ($code -ne 0) { throw "Snapshot failed ($code)" }
+  $arguments = @('backup','--json','--host',$deviceTag,'--exclude-caches') + $repositoryOptions + @('--') + $paths
+  if (!(Invoke-SnapshotSet 'restic' $restic $arguments)) { throw "Snapshot failed ($code)" }
   if ($run.result.summaries -ne 1) { throw 'Missing backup summary' }
   Invoke-WeeklyCheck $online
 
@@ -124,21 +266,20 @@ function Invoke-SnapshotBackup {
   if (!$paths.Count) { throw 'No included paths available' }
   # UTF-8 without BOM, for restic
   Save-Text $resolved (($paths -join "`n") + "`n")
-  Invoke-Tool $restic (@('backup','--json') + $group + $windowsOptions + $connection) -Summary
+  $windowsOK = Invoke-SnapshotSet 'windows' $restic (@('backup','--json') + $group + $windowsOptions + $connection)
   $windowsSummaries = $run.result.summaries
-  $run.result.windows = $code
+  $linuxOK = $true
   Log "Windows exit $code"
   # 2. The WSL home, by the Linux restic inside WSL (native file system, Linux owners and modes kept)
   if ($config.wsl) {
     Set-Phase 'wsl'
     Require-Tool $wsl ($linux + @($linuxRestic,'version'))
     $command = @('env',"RESTIC_PROGRESS_FPS=$progressFps",'RESTIC_PACK_SIZE=64',$linuxRestic,'-r',$repo,'backup','--json')
-    Invoke-Tool $wsl ($linux + $command + $group + $linuxOptions + $connection + $linuxHome) -Summary
-    $run.result.wsl = $code
+    $linuxOK = Invoke-SnapshotSet 'wsl' $wsl ($linux + $command + $group + $linuxOptions + $connection + $linuxHome)
     Log "WSL exit $code"
   }
   # Exit codes of restic: 0 fine, 3 = snapshot made but some files could not be read, anything else failed.
-  if ($run.result.windows -ne 0 -or $code -ne 0 -or $run.result.missing) {
+  if (!$windowsOK -or !$linuxOK -or $run.result.missing) {
     throw 'One or more backup sets incomplete, skipping retention'
   }
   if ($windowsSummaries -ne 1 -or $run.result.summaries -ne (1 + [int][bool]$config.wsl)) { throw 'Missing backup summary' }
@@ -148,17 +289,54 @@ function Invoke-SnapshotBackup {
   try { Measure-RepositoryUsage } catch { Log "Repository storage usage unavailable: $_" }
 }
 
+function Select-CheckFiles($job) {
+  $remaining = if ($config.copy.checkSampleBytes) { [long]$config.copy.checkSampleBytes } else { 5000000000L }
+  $json = (Invoke-Tool $rc (@('lsjson',$job.src,'--recursive','--files-only') + $job.filter) -Capture) -join "`n"
+  if ($code -ne 0 -or $json -notmatch '^\s*\[') { throw "Sample listing failed ($code)" }
+  $files = $json | ConvertFrom-Json
+  $random = [Random]::new()
+  for ($i = $files.Count; $i -gt 0; $i--) {
+    $index = $random.Next($i)
+    $item = $files[$index]
+    $files[$index] = $files[$i-1]
+    Confirm-ListingItem $item
+    if ($item.Size -le $remaining) {
+      $remaining -= $item.Size
+      $item.Path
+    }
+  }
+}
+
 function Invoke-WeeklyCheck($job) {
   $path = "$dir\$logsName\$checkName"
   $saved = Read-Text $path
   $last = if ($saved) { $saved | ConvertFrom-Json }
-  if ($last.result -eq 'OK' -and $last.source -ceq $job.src -and $last.destination -ceq $job.dst -and
+  $kind = if ($config.copy.check -eq 'sample') { 'sample' } else { 'full' }
+  if ($last.kind -eq $kind -and $last.result -eq 'OK' -and $last.source -ceq $job.src -and $last.destination -ceq $job.dst -and
       ([datetime]$last.when).AddDays(7) -gt $now) { return }
   Set-Phase 'verify'
   $report = "$dir\$logsName\$stamp"
-  $options = @('check',$job.src,$job.dst,'--one-way','--download','--use-json-log','--stats','2s','--log-level','INFO',
-               '--differ',"$report.differences",'--missing-on-dst',"$report.missing")
-  Invoke-Tool $rc ($options + $job.filter)
+  $options = @('check',$job.src,$job.dst,'--one-way')
+  $reportOptions = @('--use-json-log','--stats','2s','--log-level','INFO',
+                     '--differ',"$report.differences",'--missing-on-dst',"$report.missing")
+  $reportOptions += @(Get-CopyLimits)
+  $download = $options + @('--download') + $reportOptions
+  $check = @{kind=$kind; when=$now.ToString('o'); result='NOT CHECKED'; source=$job.src; destination=$job.dst}
+  if ($kind -eq 'sample') {
+    Invoke-Tool $rc ($options + @('--size-only') + $reportOptions + $job.filter)
+    if ($code -eq 0) {
+      try { $sample = @(Select-CheckFiles $job) }
+      catch {
+        Save-Text $path ($check | ConvertTo-Json -Compress)
+        throw
+      }
+      $check.sampleFiles = $sample.Count
+      if ($sample.Count) {
+        Save-Text "$report.sample" ($sample -join "`n")
+        Invoke-Tool $rc ($download + @('--files-from-raw',"$report.sample"))
+      }
+    }
+  } else { Invoke-Tool $rc ($download + $job.filter) }
   $result = 'OK'
   if ($code -ne 0) {
     $result = 'NOT CHECKED'
@@ -167,7 +345,7 @@ function Invoke-WeeklyCheck($job) {
       $run.result.reason = 'differences'
     }
   }
-  $check = @{when=$now.ToString('o'); result=$result; source=$job.src; destination=$job.dst}
+  $check.result = $result
   Save-Text $path ($check | ConvertTo-Json -Compress)
   if ($code -ne 0) { throw "Online verification failed ($code): $result" }
 }

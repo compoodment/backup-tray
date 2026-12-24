@@ -23,6 +23,10 @@ function Confirm-Settings($cfg) {
   foreach ($setting in 'volumeSnapshot','weeklyRetention') {
     if ($null -ne $cfg.$setting -and $cfg.$setting -isnot [bool]) { throw "Set $setting to true or false" }
   }
+  if ($null -ne $cfg.noPassword -and $cfg.noPassword -isnot [bool]) {
+    if ($cfg.language -eq 'nl') { throw 'Gebruik true of false voor noPassword' }
+    throw 'Set noPassword to true or false'
+  }
   $plan = $cfg.schedule
   if ($plan.tasks -isnot [array] -or $plan.tasks.Count -ne 2 -or !$plan.tasks[0] -or !$plan.tasks[1] -or $plan.tasks[0] -eq $plan.tasks[1]) { throw 'Set two distinct task names' }
   if ($plan.dailyHours.Count) {
@@ -39,6 +43,33 @@ function Confirm-Settings($cfg) {
   if ($cfg.copy) {
     if ($cfg.copy.source -like "$($cfg.copy.remote)*") { throw 'Use separate source and destination remotes' }
     $copy = $cfg.copy
+    $nl = $cfg.language -eq 'nl'
+    foreach ($name in 'adoptExisting','followMovedFolders') {
+      if ($null -ne $copy.$name -and $copy.$name -isnot [bool]) {
+        if ($nl) { throw "Gebruik true of false voor copy.$name" }
+        throw "Set copy.$name to true or false"
+      }
+    }
+    if ($copy.adoptExisting -or $null -ne $copy.adoptedAt) {
+      $date = [datetimeoffset]::MinValue
+      if ($copy.adoptedAt -isnot [string] -or $copy.adoptedAt -notmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)?\z' -or
+          ![datetimeoffset]::TryParse($copy.adoptedAt,[cultureinfo]::InvariantCulture,'None',[ref]$date)) {
+        if ($nl) { throw 'Geef copy.adoptedAt als ISO-datum met tijd' }
+        throw 'Set copy.adoptedAt to an ISO date and time'
+      }
+    }
+    if ($null -ne $copy.check -and ($copy.check -isnot [string] -or $copy.check -notin 'full','sample')) {
+      if ($nl) { throw 'Kies full of sample voor copy.check' }
+      throw 'Set copy.check to full or sample'
+    }
+    foreach ($name in 'checkSampleBytes','transfers','checkers') {
+      $value = $copy.$name
+      if ($null -eq $value) { continue }
+      if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 1 -or ($name -ne 'checkSampleBytes' -and $value -gt [int]::MaxValue)) {
+        if ($nl) { throw "Gebruik een positief geheel getal voor copy.$name" }
+        throw "Set copy.$name to a positive integer"
+      }
+    }
     if (!$copy.source -or $copy.remote -notmatch '^[^:/\\]+:$' -or $copy.sourceFolder -eq $copy.deviceFolder) { throw 'Check copy remotes and folders' }
     foreach ($branch in 'sourceFolder','deviceFolder') {
       $destination = $copy.remote + $copy.$branch
@@ -171,6 +202,7 @@ function Start-Record($checkpoint) {
     checkpoint=$checkpoint; finished=$null; log=$log; result=@{new=0; changed=0}; offset=0
     last_ok=$previous.last_ok; last_ok_run=$previous.last_ok_run
     last_start=$previous.last_start; first=$previous.first; first_pass=$previous.first_pass
+    skipped=$previous.skipped
     owner=$PID; owner_start=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks.ToString()
   }
   if (!$run.first) { $run.first = $run.started }
@@ -181,11 +213,13 @@ function Finish-Record($state, $checkpoint, [switch]$Daily) {
   $run.finished = (Get-Date).ToString('o')
   $run.state = $state
   if ($state -eq 'ok') {
+    $run.skipped = @($currentSkips.Values)
     $run.checkpoint = if ($Daily) { $run.finished } else { $checkpoint }
     $run.last_ok = $run.finished
     $run.last_ok_run = $stamp
     $run.last_start = $run.started
   } else {
+    $run.skipped = $previous.skipped
     $run.checkpoint = $initialCheckpoint
     $run.last_ok = $previous.last_ok
     $run.last_ok_run = $previous.last_ok_run
@@ -217,17 +251,7 @@ function Invoke-Tool($exe,[string[]]$argv,[switch]$Capture,[switch]$Summary) {
     if ($Capture -and $_ -is [string]) { $_ }
     else {
       Log "$_"
-      if ($Summary -and $_ -is [string] -and $_.TrimStart([char]0xFEFF) -match '^\s*\{') {
-        $eventData = $_.TrimStart([char]0xFEFF) | ConvertFrom-Json
-        if ($eventData.message_type -eq 'exit_error' -and !$run.result.reason) {
-          $run.result.reason = Get-FailureKind $eventData.message
-        }
-        if ($eventData.message_type -eq 'summary') {
-          $run.result.new += [long]$eventData.files_new
-          $run.result.changed += [long]$eventData.files_changed
-          $run.result.summaries++
-        }
-      }
+      if ($Summary) { Read-SnapshotLine "$_" }
     }
     $ErrorActionPreference = 'Continue'
   }
@@ -253,7 +277,8 @@ function Initialize-Cloud {
 function Get-ProfileFolders($name) {
   $literal = Join-Path $HOME $name
   $path = $literal
-  if ($known.ContainsKey($name)) {
+  # followMovedFolders false keeps to the profile itself, for a PC whose moved folders are in the online copy already.
+  if ($known.ContainsKey($name) -and $config.copy.followMovedFolders -ne $false) {
     $folderId = [Environment+SpecialFolder]($known[$name])
     $path = [Environment]::GetFolderPath($folderId, 'DoNotVerify')
     if (!$path) { throw "Cannot locate $name" }

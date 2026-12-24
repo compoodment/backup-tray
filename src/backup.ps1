@@ -14,7 +14,6 @@ $box = $config.probe.host
 $lud = if ($config.gameBackup) { [Environment]::ExpandEnvironmentVariables($config.gameBackup) }
 $sftp = "$env:SystemRoot\System32\OpenSSH\sftp.exe"
 $env:RESTIC_REPOSITORY = $repo
-$env:RESTIC_PASSWORD_FILE = "$base\password.txt"
 $env:RESTIC_PACK_SIZE = '64'
 $resolved = "$base\state\include-now.txt"
 $forgetFile = "$base\state\last-forget.txt"
@@ -38,7 +37,7 @@ $linux = '-d',$config.wsl.distribution,'-u',$config.wsl.user,'-e'
 $linuxHome = $config.wsl.source
 $linuxRestic = $config.wsl.restic
 $linuxBase = $config.wsl.dataDirectory
-$linuxOptions = '--password-file',"$linuxBase/password.txt",'--tag','wsl','--one-file-system','--exclude-caches','--exclude-file',"$linuxBase/exclude-wsl.txt"
+$linuxOptions = '--tag','wsl','--one-file-system','--exclude-caches','--exclude-file',"$linuxBase/exclude-wsl.txt"
 $windowsOptions = '--tag','windows','--exclude-caches','--files-from-verbatim',$resolved
 if ($config.volumeSnapshot) { $windowsOptions += '--use-fs-snapshot' }
 if ($config.excludeFile) { $windowsOptions += '--iexclude-file',"$base\$($config.excludeFile)" }
@@ -107,7 +106,7 @@ function WaitForBox([int]$minutes = $waitMinutes) {
 # data directories. Neither other accounts nor provider snapshots are visible.
 function Measure-RepositoryUsage {
   if ($repo -notmatch '^sftp:([^:]+):\.$') {
-    $stats = Invoke-Tool $restic @('stats','--mode','raw-data','--json') -Capture
+    $stats = Invoke-Tool $restic (@('stats','--mode','raw-data','--json') + $repositoryOptions) -Capture
     if ($code -ne 0) { throw "Reading repository size failed ($code)" }
     $bytes = ($stats -join ' ' | ConvertFrom-Json).total_size
     if ($null -eq $bytes) { throw 'Repository size missing' }
@@ -178,12 +177,17 @@ try {
   $run.result.summaries = 0
   # restic and wsl inherit it
   try { (Get-Process -Id $PID).PriorityClass = 'BelowNormal' } catch { Log "Priority: $_" }
-  # restic writes warnings to stderr; they go to the log, not a throw
-  if ($isCloud) {
-    Invoke-CopyBackup
+  $currentSkips = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+  $repositoryOptions = @(Get-RepositoryOptions)
+  if ($config.noPassword) {
+    $env:RESTIC_PASSWORD_FILE = $null
+    $connection += $repositoryOptions
+    $transport += $repositoryOptions
   } else {
-    Invoke-SnapshotBackup
+    $env:RESTIC_PASSWORD_FILE = "$base\password.txt"
+    $linuxOptions += '--password-file',"$linuxBase/password.txt"
   }
+  Invoke-AwakeBackup
   if ($intervalHours) { Finish-Record 'ok' $run.started }
   else { Finish-Record 'ok' -Daily }
   $outcome = 'ok'

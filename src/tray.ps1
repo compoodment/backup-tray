@@ -126,6 +126,8 @@ if ($dutch) {
     UpdateBroken = 'De nieuwe versie kon niet worden geïnstalleerd of werkte niet, dus je houdt de versie die je had en je back-ups gaan gewoon door.'
   }
 }
+$W.Skipped = if ($dutch) { 'Bestanden overgeslagen: {0}' } else { 'Files skipped: {0}' }
+$W.BusyWeek = if ($dutch) { 'Al 7 dagen in gebruik. Sluit het programma en probeer opnieuw.' } else { 'In use for 7 days. Close the program and try again.' }
 $W.Retry = if ($dutch) { 'Opnieuw proberen' } else { 'Try again' }
 $W.WaitStop = if ($dutch) { 'De huidige stap wordt eerst afgemaakt' } else { 'Waiting for the current step to finish' }
 $W.Stopped = if ($dutch) { 'Back-up gestopt' } else { 'Backup stopped' }
@@ -348,6 +350,10 @@ function Get-Status {
     elseif (($now - $s.LastOk).TotalDays -ge $WarnDays) { $s.State='old' }
     else {
       $s.State='ok'
+      $s.Skipped = $record.skipped.Count
+      foreach ($file in $record.skipped) {
+        if ([datetimeoffset]$file.since -le ([datetimeoffset]$now).AddDays(-7)) { $s.SkipAttention = $true }
+      }
       $elapsed = ([datetimeoffset]$record.finished - [datetimeoffset]$record.started).TotalMinutes
       if ($elapsed -ge 0) { $s.Minutes = [math]::Ceiling($elapsed) }
       $s.New=$record.result.new; $s.Changed=$record.result.changed
@@ -435,7 +441,11 @@ function Format-Failure($record) {
     if ($dutch) { return 'Controle van online bestanden mislukt' }
     return 'Online file verification failed'
   }
-  $r = $record.result
+  $r = @{}
+  foreach ($field in 'windows','wsl','restic','reason','missing','cloud','device') {
+    $flag = $field + 'Skipped'
+    if (!$record.result.$flag) { $r[$field] = $record.result.$field }
+  }
   foreach ($set in "Windows","WSL","restic") {
     if ($r.$set -eq 3) {
       $label = if ($set -eq "restic") { "Restic" } else { $set }
@@ -445,6 +455,7 @@ function Format-Failure($record) {
   }
   if ($dutch) {
     switch ($r.reason) {
+      'passwordFile' { return 'Controleer noPassword. Er staat ook een password.txt.' }
       'space' { return 'Er is te weinig opslagruimte' }
       'access' { return 'Toegang geweigerd' }
       'locked' { return 'De back-upopslag is vergrendeld' }
@@ -468,6 +479,7 @@ function Format-Failure($record) {
     }
   }
   switch ($r.reason) {
+    'passwordFile' { return 'Check noPassword. A password.txt file is also present.' }
     'space' { return 'There is not enough storage space' }
     'access' { return 'Access was denied' }
     'locked' { return 'The backup repository is locked' }
@@ -525,7 +537,8 @@ if ($SelfTest) {
     function rclone.exe { $commands.Add(($args -join ' ')); $script:LASTEXITCODE = [int]($args[0] -eq 'check') }
     $commands = [Collections.Generic.List[string]]::new()
     try { & "$PSScriptRoot\migrate.ps1" 'archive:' 'online:'; return $false } catch { if ($_ -notlike '*Review differences*') { throw } }
-    $commands[0] -eq 'copy archive: online: --ignore-existing' -and $commands[1] -eq 'check archive: online: --one-way --download'
+    $limits = '--transfers 2 --checkers 4 --timeout 5m --retries 3 --low-level-retries 10'
+    $commands[0] -eq "copy archive: online: --ignore-existing $limits" -and $commands[1] -eq "check archive: online: --one-way --download $limits"
   }
   Test-Case 'lock access failures are recorded and rethrown' {
     function Open-Lock { throw 'access denied' }
@@ -557,6 +570,138 @@ if ($SelfTest) {
     Invoke-WeeklyCheck $job
     Invoke-WeeklyCheck $job
     $state.calls -eq 2 -and $state.command -like 'check online: target: --one-way --download *--exclude skip'
+  }
+  Test-Case 'adoption retries only uncertain paths and saves inventory after both passes' {
+    $config = @{copy=@{adoptExisting=$true; adoptedAt='2026-12-01T12:00:00Z'; transfers=1; checkers=3}}
+    $job = @{name='online'; src='source:'; dst='target:'; filter=@()}
+    $options = @('copy','source:','target:','--backup-dir','target:versions/test')
+    $files = @{}
+    $state = @{lists=0; uploads=0; interrupt=$true}
+    function Read-Text($path) { $files[$path] }
+    function Save-Text($path,$value) { $files[$path] = $value }
+    function Invoke-Tool($exe,$argv,[switch]$Capture) {
+      $script:code = 0
+      if ($Capture) {
+        if ($argv[1] -eq 'target:') { $state.lists++; return $listing }
+        return '[{"Path":"same","Size":4,"ModTime":"2026-12-01T13:00:00+01:00","Hashes":{"md5":"a"}},
+                 {"Path":"missing","Size":2,"ModTime":"2026-11-30T00:00:00Z"},
+                 {"Path":"resized","Size":3,"ModTime":"2026-11-30T00:00:00Z"},
+                 {"Path":"recent","Size":4,"ModTime":"2026-12-01T12:00:01Z"}]'
+      }
+      if (($argv -join ' ') -notlike '*--backup-dir target:versions/test --transfers 1 --checkers 3 --timeout 5m --retries 3 --low-level-retries 10*') { throw 'Wrong copy arguments' }
+      if ('--ignore-times' -in $argv) {
+        $state.uploads++
+        if ($files['inventory.paths'] -cne "missing`nresized`nrecent") { throw 'Unexpected upload' }
+        if ($state.interrupt) { throw 'Interrupted' }
+      } elseif ('--size-only' -notin $argv) { throw 'Unexpected date comparison' }
+    }
+    foreach ($listing in '[]','invalid','[{"Path":"same"}]') {
+      try { Invoke-ContentCopy $job $options 'inventory'; return $false } catch { if ($_ -notmatch 'listing|inventory') { throw } }
+    }
+    $listing = '[{"Path":"same","Size":4},{"Path":"resized","Size":7},{"Path":"recent","Size":4}]'
+    try { Invoke-ContentCopy $job $options 'inventory'; return $false } catch { if ($_ -notmatch 'Interrupted') { throw } }
+    if ($files.inventory) { return $false }
+    $state.interrupt = $false
+    $listing = '[{"Path":"same","Size":4},{"Path":"missing","Size":2},{"Path":"resized","Size":3},{"Path":"recent","Size":4}]'
+    Invoke-ContentCopy $job $options 'inventory'
+    Invoke-ContentCopy $job $options 'inventory'
+    $state.uploads -eq 2 -and $state.lists -eq 5 -and $files['inventory.pending'] -eq '[]'
+  }
+  Test-Case 'followMovedFolders false copies only the profile folder' {
+    $known = @{Documents='MyDocuments'}
+    function Test-Path { $true }
+    function Join-Path($parent,$name) { "X:\profile\$name" }  # Differs from where Windows says Documents is.
+    $config = @{copy=@{followMovedFolders=$false}}
+    $own = @(Get-ProfileFolders 'Documents')
+    $config = @{copy=@{}}
+    $both = @(Get-ProfileFolders 'Documents')
+    $own.Count -eq 1 -and $own[0].name -eq 'Documents' -and $own[0].path -eq 'X:\profile\Documents' -and
+      $both.Count -eq 2 -and $both[1].name -eq 'Documents-original'
+  }
+  Test-Case 'sample checks every size then finds a same-size difference within the byte limit' {
+    $config = @{copy=@{check='sample';checkSampleBytes=4}}
+    $state = @{}; $run = @{result=@{}}; $now = Get-Date
+    function Set-Phase {}
+    function Read-Text($path) { if ($path -like '*.differences') { $state.difference } }
+    function Save-Text($path,$value) {
+      if ($path -like '*.sample') { $state.sample = $value }
+      else { $state.saved = $value | ConvertFrom-Json }
+    }
+    function Invoke-Tool($exe,$argv,[switch]$Capture) {
+      $script:code = 0
+      if ($Capture) { return '[{"Path":"changed","Size":4},{"Path":"large","Size":5}]' }
+      if (($argv -join ' ') -notlike '*--transfers 2 --checkers 4 --timeout 5m --retries 3 --low-level-retries 10*') { throw 'Missing limits' }
+      if ('--size-only' -in $argv) { $state.sizes = '--exclude' -in $argv }
+      elseif ($state.sizes -and '--download' -in $argv -and '--files-from-raw' -in $argv -and '--exclude' -notin $argv) {
+        $state.difference = $state.sample
+        $script:code = 1
+      }
+    }
+    try { Invoke-WeeklyCheck @{src='a:';dst='b:';filter=@('--exclude','skip')}; return $false }
+    catch { $state.difference -eq 'changed' -and $state.saved.kind -eq 'sample' -and $state.saved.result -eq 'DIFFERENCES' }
+  }
+  Test-Case 'passwordless repository refuses a password file' {
+    function Test-Path($LiteralPath) { $present }
+    $run = @{result=@{}}
+    $config = @{noPassword=$true}
+    $present = $false
+    if ((Get-RepositoryOptions) -ne '--insecure-no-password') { return $false }
+    $present = $true
+    try { Get-RepositoryOptions; $false } catch { $_ -like '*password.txt*' }
+  }
+  Test-Case 'release the display and system after a failed backup' {
+    $calls = [Collections.Generic.List[long]]::new()
+    function Set-Awake($flags) { $calls.Add($flags) }
+    function Invoke-CopyBackup { throw 'test failure' }
+    $isCloud = $true
+    try { Invoke-AwakeBackup; $false } catch { $_ -like '*test failure*' -and ($calls -join ',') -eq '2147483651,2147483648' }
+  }
+  Test-Case 'locked files carry their dates across sets and warn after seven days' {
+    function Test-SkippedFile { !$directory }
+    $previous = @{skipped=@(@{set='windows';path='C:\busy';since='2026-12-01T12:00:00Z'})}
+    $currentSkips = @{}
+    $run = @{started='2026-12-08T11:00:00Z';run_id='2026-12-08_110000';result=@{summaries=0}}
+    function Invoke-Tool($exe,$argv,[switch]$Summary) {
+      $script:code = 3
+      Read-SnapshotLine '{"message_type":"error","during":"archival","item":"C:\\busy","error":{"message":"open C:\\busy: The process cannot access the file because it is being used by another process."}}'
+      if ($mixed) { Read-SnapshotLine '{"message_type":"error","during":"archival","item":"other","error":{"message":"Access is denied."}}' }
+      Read-SnapshotLine '{"message_type":"summary","files_new":1}'
+      Read-SnapshotLine '{"message_type":"exit_error","code":3}'
+    }
+    $mixed = $true
+    if (Invoke-SnapshotSet 'windows' 'fake' @()) { return $false }
+    $mixed = $false
+    $directory = $true
+    if (Invoke-SnapshotSet 'windows' 'fake' @()) { return $false }
+    $directory = $false
+    foreach ($set in 'windows','wsl','restic') {
+      if (!(Invoke-SnapshotSet $set 'fake' @())) { return $false }
+    }
+    function Save-State {}
+    function Get-BackupTaskRunning { $false }
+    function Get-Date { ([datetimeoffset]$time).LocalDateTime }
+    function Read-Text($path) { if ($path -eq $statusPath) { $run | ConvertTo-Json -Depth 5 } }
+    $time = '2026-12-08T11:59:59Z'
+    Finish-Record 'ok' -Daily
+    $s = Get-Status
+    if ($s.State -ne 'ok' -or $s.Skipped -ne 3 -or $s.SkipAttention) { return $false }
+    $time = '2026-12-08T12:00:00Z'
+    if (!(Get-Status).SkipAttention) { return $false }
+    $currentSkips.Clear()
+    Finish-Record 'ok' -Daily
+    (Get-Status).Skipped -eq 0
+  }
+  Test-Case 'new settings reject mistakes in either language' {
+    foreach ($language in 'nl','en') {
+      foreach ($field in 'transfers','checkers','checkSampleBytes','adoptExisting','followMovedFolders','adoptedAt','check','noPassword') {
+        $settings = Read-Settings $configPath
+        $settings.language = $language
+        $target = if ($field -eq 'noPassword') { $settings } else { $settings.copy }
+        $target | Add-Member -NotePropertyName $field -NotePropertyValue 'bad'
+        try { Confirm-Settings $settings; return $false } catch { if ("$_" -notlike "*$field*") { throw } }
+      }
+    }
+    $true
   }
   Test-Case 'same size replacements force a copy for both sources' {
     function Invoke-Tool($exe,$argv,[switch]$Capture) {
@@ -590,10 +735,11 @@ if ($SelfTest) {
     }
     $commands = [Collections.Generic.List[string]]::new()
     $run = @{result=@{summaries=0}; started='start'}
+    $repositoryOptions = @('--insecure-no-password')
     $stamp = 'example'
     Invoke-CopyBackup
     $commands.Count -eq 5 -and $commands[0] -like 'copy source: destination:online --backup-dir destination:versions/example/online *' -and
-      $commands[3] -like 'backup * -- Documents Pictures' -and $commands[4] -eq 'size destination: --json' -and
+      $commands[3] -like 'backup * --insecure-no-password -- Documents Pictures' -and $commands[4] -eq 'size destination: --json' -and
       $run.published -eq 'destination:status/last-run.txt example OK' -and $run.saved -eq 'start'
   }
   Test-Case 'Windows alone requires a summary and never prunes after a failed backup' {
@@ -874,16 +1020,22 @@ if ($SelfTest) {
     function Invoke-Tool($exe,$argv,[switch]$Summary) {
       $script:code = 0
       if ($run.phase -eq 'wsl' -and $case -eq 'failed') { $script:code = 3 }
+      if ($case -eq 'locked') {
+        $script:code = 3
+        Read-SnapshotLine '{"message_type":"error","item":"busy","during":"archival","error":{"message":"file is in use"}}'
+      }
       if ($case -eq 'duplicate') {
         if ($run.phase -eq 'wsl') { $run.result.summaries += 2 }
       } else { $run.result.summaries++ }
     }
-    foreach ($case in 'failed','missing','duplicate','success') {
+    function Test-SkippedFile { $true }
+    $currentSkips = @{}
+    foreach ($case in 'failed','missing','duplicate','success','locked') {
       $run = @{result=@{missing=[int]($case -eq 'missing'); summaries=0}}
       try { Invoke-SnapshotBackup } catch {
-        if ($case -eq 'success' -or $_ -notmatch 'incomplete|Missing backup summary') { throw }
+        if ($case -in 'success','locked' -or $_ -notmatch 'incomplete|Missing backup summary') { throw }
       }
-      if ($null -eq $run.result.wsl -or [bool]$run.pruned -ne ($case -eq 'success')) { return $false }
+      if ($null -eq $run.result.wsl -or [bool]$run.pruned -ne ($case -in 'success','locked')) { return $false }
     }
     $true
   }
@@ -1448,10 +1600,18 @@ function Update-Form($s) {
       'check' { Set-ControlValue $lTitle 'Text' ($W.CheckAttention); Set-ControlValue $lSub 'Text' ($W.FullHelp) }
       default   { Set-ControlValue $lTitle 'Text' ($W.Unknown); Set-ControlValue $lSub 'Text' ($W.LastNone) }
     }
+    if ($s.Skipped) {
+      $detail = $lSub.Text + $Dot + ($W.Skipped -f $s.Skipped)
+      if ($s.SkipAttention) {
+        if ($isOk) { Set-ControlValue $lTitle Text $W.Attention }
+        $detail += $Dot + $W.BusyWeek
+      }
+      Set-ControlValue $lSub Text $detail
+    }
     if ($s.Stopping) { Set-ControlValue $lTitle Text $W.Stopping; Set-ControlValue $lSub Text $W.WaitStop }
     Set-ControlValue $lUsage Text (Format-Usage $s)
     if (-not $isRun) {
-      if ($isOk) { Set-ControlValue $pic 'Image' ($Big.ok) } elseif ($s.State -eq 'failed' -or $s.State -eq 'old' -or $s.State -eq 'full' -or $s.State -eq 'unfinished' -or $s.State -eq 'check') { Set-ControlValue $pic 'Image' ($Big.warn) } else { Set-ControlValue $pic 'Image' ($Big.none) }
+      if ($s.SkipAttention) { Set-ControlValue $pic Image $Big.warn } elseif ($isOk) { Set-ControlValue $pic 'Image' ($Big.ok) } elseif ($s.State -eq 'failed' -or $s.State -eq 'old' -or $s.State -eq 'full' -or $s.State -eq 'unfinished' -or $s.State -eq 'check') { Set-ControlValue $pic 'Image' ($Big.warn) } else { Set-ControlValue $pic 'Image' ($Big.none) }
     }
 
     Set-ControlValue $prog 'Visible' ($isRun -and ($s.Percent -ge 0 -or $s.InRestic))
@@ -1539,10 +1699,15 @@ function Update-Tray($s) {
     'check' { $t = $W.CheckAttention }
     default   { $t = $W.LastNone }
   }
+  if ($s.Skipped -and $s.State -eq 'ok') {
+    $t = if ($s.SkipAttention) { $W.Attention } else { $W.Done }
+    $t += $Dot + ($W.Skipped -f $s.Skipped)
+  }
   if ($s.Stopping) { $t = $W.Stopping }
   if ($t.Length -gt 63) { $t = $t.Substring(0, 63) }
   Set-ControlValue $tray Text ($t)
-  if ($s.State -eq 'ok') { Set-ControlValue $tray Icon ($Icons.ok) }
+  if ($s.SkipAttention) { Set-ControlValue $tray Icon $Icons.warn }
+  elseif ($s.State -eq 'ok') { Set-ControlValue $tray Icon ($Icons.ok) }
   elseif ($s.State -eq 'failed' -or $s.State -eq 'old' -or $s.State -eq 'full' -or $s.State -eq 'unfinished' -or $s.State -eq 'check') { Set-ControlValue $tray Icon ($Icons.warn) }
   elseif ($s.State -ne 'running') { Set-ControlValue $tray Icon ($Icons.none) }
 }
