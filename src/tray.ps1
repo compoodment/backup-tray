@@ -1169,13 +1169,11 @@ if ($SelfTest) {
     $path = "$env:TEMP\backup-read-$([guid]::NewGuid()).txt"
     [IO.File]::WriteAllText($path,'whole')
     $lock = [IO.File]::Open($path,'Open','ReadWrite','None')
-    $release = [PowerShell]::Create().AddScript('param($lock) Start-Sleep -Milliseconds 80; $lock.Dispose()').AddArgument($lock)
-    try {
-      $pending = $release.BeginInvoke()
-      $text = Read-Text $path
-      [void]$release.EndInvoke($pending)
-      $text -ceq 'whole'
-    } finally { $lock.Dispose(); $release.Dispose(); [IO.File]::Delete($path) }
+    $waits = @{count=0}
+    # Release the file during the first wait, so the test doesn't depend on timing.
+    function Start-Sleep { $waits.count++; $lock.Dispose() }
+    try { (Read-Text $path) -ceq 'whole' -and $waits.count -eq 1 }
+    finally { $lock.Dispose(); [IO.File]::Delete($path) }
   }
   Test-Case 'status.json' {
     function Test-RunOwner($record) { return $true }
