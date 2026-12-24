@@ -57,6 +57,10 @@ function Confirm-Settings($cfg) {
         if ($nl) { throw 'Geef copy.adoptedAt als ISO-datum met tijd' }
         throw 'Set copy.adoptedAt to an ISO date and time'
       }
+      if ($date -gt [datetimeoffset]::Now) {
+        if ($nl) { throw 'copy.adoptedAt ligt in de toekomst' }
+        throw 'copy.adoptedAt is in the future'
+      }
     }
     if ($null -ne $copy.check -and ($copy.check -isnot [string] -or $copy.check -notin 'full','sample')) {
       if ($nl) { throw 'Kies full of sample voor copy.check' }
@@ -273,6 +277,12 @@ function Initialize-Cloud {
   $script:restic = Find-Tool $snapshotPattern
   $env:PATH = (Split-Path $rc) + ';' + $env:PATH
   $env:RESTIC_REPOSITORY = $repo
+}
+function Test-LongSkip($skips,[datetimeoffset]$now) {
+  foreach ($file in $skips) {
+    if ([datetimeoffset]$file.since -le $now.AddDays(-7)) { return $true }
+  }
+  return $false
 }
 function Get-ProfileFolders($name) {
   $literal = Join-Path $HOME $name

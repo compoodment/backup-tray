@@ -284,7 +284,11 @@ function Invoke-SnapshotBackup {
   }
   if ($windowsSummaries -ne 1 -or $run.result.summaries -ne (1 + [int][bool]$config.wsl)) { throw 'Missing backup summary' }
   Set-Phase 'finishing'
-  if ($config.weeklyRetention) { Update-Retention }
+  if ($config.weeklyRetention) {
+    # A file that is always locked is missing from every new snapshot. Old ones may hold its last copy.
+    if (Test-LongSkip $currentSkips.Values (Get-Date)) { Log 'Retention skipped: a file has been locked for seven days or more' }
+    else { Update-Retention }
+  }
   Add-VerifiedLine $history "$stamp OK"
   try { Measure-RepositoryUsage } catch { Log "Repository storage usage unavailable: $_" }
 }

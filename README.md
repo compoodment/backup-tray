@@ -128,6 +128,8 @@ same file has been skipped for seven days. See `skipped` in
 `logs\status.json` for the set, path and first skip time. A successful
 run clears files it could read. Other read errors and unexplained restic
 exit codes still fail the run. Rclone errors still fail their copy step.
+While a file has been skipped for seven days or more, `weeklyRetention`
+deletes nothing, because an old snapshot may hold its last copy.
 
 Only a sharing violation skips a busy run. Other lock errors fail the task
 and are recorded in `logs\lock-errors.log` when writable.

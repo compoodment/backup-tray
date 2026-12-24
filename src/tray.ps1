@@ -352,7 +352,7 @@ function Get-Status {
       $s.State='ok'
       $s.Skipped = $record.skipped.Count
       foreach ($file in $record.skipped) {
-        if ([datetimeoffset]$file.since -le ([datetimeoffset]$now).AddDays(-7)) { $s.SkipAttention = $true }
+        if (Test-LongSkip @($file) $now) { $s.SkipAttention = $true }
       }
       $elapsed = ([datetimeoffset]$record.finished - [datetimeoffset]$record.started).TotalMinutes
       if ($elapsed -ge 0) { $s.Minutes = [math]::Ceiling($elapsed) }
@@ -690,6 +690,39 @@ if ($SelfTest) {
     $currentSkips.Clear()
     Finish-Record 'ok' -Daily
     (Get-Status).Skipped -eq 0
+  }
+  Test-Case 'retention waits while a file has been locked for seven days' {
+    $config = @{weeklyRetention=$true}
+    $box = $null; $lud = $null
+    function Require-Tool {}
+    function Set-Phase {}
+    function Get-IncludedPaths { 'C:\Docs' }
+    function Save-Text {}
+    function Log {}
+    function Measure-RepositoryUsage {}
+    function Add-VerifiedLine {}
+    function Test-SkippedFile { $true }
+    function Update-Retention { $run.pruned = $true }
+    function Invoke-Tool {
+      $script:code = 3
+      Read-SnapshotLine '{"message_type":"error","item":"busy","during":"archival","error":{"message":"file is in use"}}'
+      $run.result.summaries++
+    }
+    foreach ($days in 6,7) {
+      $currentSkips = @{}
+      $previous = @{skipped=@(@{set='windows'; path='busy'; since=(Get-Date).AddDays(-$days).AddMinutes(-1).ToString('o')})}
+      $run = @{started=(Get-Date).ToString('o'); result=@{missing=0; summaries=0}}
+      Invoke-SnapshotBackup
+      if ([bool]$run.pruned -ne ($days -eq 6)) { return $false }
+    }
+    $true
+  }
+  Test-Case 'adoptedAt refuses a date in the future' {
+    $settings = Read-Settings $configPath
+    $settings.copy | Add-Member -NotePropertyName adoptedAt -NotePropertyValue (Get-Date).AddMinutes(-5).ToString('o')
+    Confirm-Settings $settings
+    $settings.copy.adoptedAt = (Get-Date).AddMinutes(5).ToString('o')
+    try { Confirm-Settings $settings; $false } catch { "$_" -like '*adoptedAt*future*' -or "$_" -like '*adoptedAt*toekomst*' }
   }
   Test-Case 'new settings reject mistakes in either language' {
     foreach ($language in 'nl','en') {
@@ -1031,7 +1064,7 @@ if ($SelfTest) {
     function Test-SkippedFile { $true }
     $currentSkips = @{}
     foreach ($case in 'failed','missing','duplicate','success','locked') {
-      $run = @{result=@{missing=[int]($case -eq 'missing'); summaries=0}}
+      $run = @{started=(Get-Date).ToString('o'); result=@{missing=[int]($case -eq 'missing'); summaries=0}}
       try { Invoke-SnapshotBackup } catch {
         if ($case -in 'success','locked' -or $_ -notmatch 'incomplete|Missing backup summary') { throw }
       }
